@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environments
+.venv/
+venv/
+env/
+
+# Model weights (large, downloaded separately)
+models/
+*.onnx
+*.pth
+*.ckpt
+*.safetensors
+*.npz
+
+# Generated outputs
+demo_out/
+output/
+outputs/
+*.tmp
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

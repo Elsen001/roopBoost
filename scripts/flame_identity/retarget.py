@@ -247,8 +247,8 @@ class TemporalSmoother:
     alpha: float = 0.7
     velocity: float = 0.0
     max_step: Optional[float] = 0.05
-    _state: Optional[np.ndarray] = field(default=None, repr=False)
-    _previous: Optional[np.ndarray] = field(default=None, repr=False)
+    _state: Optional[np.ndarray] = field(default=None, repr=False, init=False)
+    _previous: Optional[np.ndarray] = field(default=None, repr=False, init=False)
 
     def __post_init__(self) -> None:
         self._validate()

@@ -27,6 +27,10 @@ mənbə (foto / FLAME β)          hədəf kadr (68 landmark)
   birbaşa müqayisə olunur.
 - Hər çağırışda ölçülə bilən hesabat qaytarır: `distance_before/after`,
   `improvement`, hər mod üzrə dəyişiklik, piksel yerdəyişməsi.
+- Fonu və saçı qoruyur: TPS iki sabit halqadan keçirilir (anchor pinning).
+- Videoda titrəməni azaldır: yerdəyişmə sahəsi üzrə temporal filtr.
+- Swap-dan sonra işıq/rəng fərqini düzəldir (`harmonize_colors`), neyral refiner
+  üçün `Refiner` interfeysi verir.
 
 **Etmir (və bunu gizlətmirik)**
 
@@ -72,6 +76,62 @@ hündürlük məxrəcini də dəyişir), hər addımda:
 Nəticə hədəf landmark-larına TPS ilə köçürülür və yalnız üz bölgəsi kompozit olunur.
 Maska **içəri doğru** feather olunur ki, warped dəri fonun üzərinə çəkilib "halo"
 yaratmasın.
+
+### Kənar sabitlənməsi (boundary anchor pinning)
+
+TPS yalnız 68 nöqtə ilə qurulanda üzdən kənarda *ekstrapolyasiya* edir: çənənin
+yanındakı fon əyilir, saç xətti dartılır. Ona görə spline üzün ətrafındakı **iki
+sabit halqadan** (1.35× və 1.9× yarım-ölçü) keçirilir; halqa nöqtələri özlərinə
+map olunur, yəni deformasiya orada sıfıra düşür.
+
+| məsafə (üz eninə nisbətən) | anchorsız sürüşmə | anchor ilə |
+|---|---|---|
+| 1.35× | 15.5 px | **0.0 px** |
+| 1.6× | 18.4 px | **1.0 px** |
+| 2.5× | 28.7 px | **1.5 px** |
+
+68 landmark yenə də dəqiq köçür (`< 1e-6 px`), çünki onlar kontrol nöqtələridir.
+`anchor_scale=0` köhnə davranışı qaytarır.
+
+### Zaman sabitlənməsi (temporal smoothing)
+
+Videoda kadr-kadr titrəməni azaltmaq üçün `TemporalSmoother` **mütləq
+koordinatları yox, yerdəyişmə sahəsini** (`retargeted − landmarks`) filtrləyir.
+Fərq vacibdir: mütləq koordinat hamarlananda baş hərəkət edəndə warp 1–2 kadr
+geridə qalır və üz "üzür". Yerdəyişmə sahəsi isə kamera hərəkətindən asılı deyil,
+ona görə baş hərəkəti 1:1 keçir, yalnız identiklik dəyişikliyi hamarlanır.
+
+```python
+smoother = TemporalSmoother(alpha=0.7, velocity=0.0, max_step=0.05)
+for plan in per_frame_plans:
+    steady = smoother.smooth(plan)
+    frame = warp_image(frame, steady.landmarks, steady.retargeted)
+```
+
+- `alpha` — yaddaş (0.7 ≈ 3 kadr, 0.9 ≈ 10 kadr),
+- `velocity` — sürət kompensasiyası (0 = sıçrayışsız, 0.3 = gecikmə azalır),
+- `max_step` — bir kadrda yerdəyişmənin maksimal dəyişməsi (səhv deteksiyaya qarşı).
+
+### İşıq / rəng harmonizasiyası
+
+Swap-dan sonra yapışdırılmış üz mənbə fotosunun ekspozisiyasını gətirir, boyun və
+fon isə hədəfin. `harmonize_colors` yalnız **aşağı tezlikli** LAB statistikasını
+(orta və standart sapma) köçürür, ona görə dəri teksturası və kölgələr qalır.
+
+Referans **swap-dan əvvəlki kadr** olmalıdır — məqsəd hədəfin işığını saxlamaqdır.
+Ətrafdakı halqadan təxmin etmək səhvdir (o, əsasən saç/fondur) və API bunu
+məcburi referansla bağlayır:
+
+```python
+swapped = ...                      # inswapper çıxışı
+fixed = harmonize_colors(swapped, face_points, reference=target_frame, strength=0.6)
+```
+
+Ölçmə (süni "yapışdırılmış üz", rəng fərqi orta piksel): **20.3 → 4.05**.
+
+Neyral refiner üçün interfeys hazırdır — `Refiner` protokolu və `CallableRefiner`:
+istənilən `(image, mask_points=...) -> uint8` funksiyası (məsələn diffusers
+pipeline) qoşulur. Modul özü model daşımır və piksel uydurmur.
 
 ## Asılılıqlar
 
@@ -167,24 +227,40 @@ for plan in smooth_plans(plans, alpha=0.7):
     frame = warp_image(frame, plan.landmarks, plan.retargeted)
 ```
 
+Landmark-ları yenidən deteksiya etmədən warped kadra köçürmək (inswapper 5 kps
+istəyir, `warp_image` ilə eyni spline istifadə olunur):
+
+```python
+from scripts.flame_identity import plan_retarget, warp_image, warp_points
+
+plan = plan_retarget(pts, source_shape, strength=0.6)
+frame = warp_image(frame, plan.landmarks, plan.retargeted)
+face.kps = warp_points(plan.landmarks, plan.retargeted, face.kps).astype("float32")
+frame = swapper.get(frame, face, source_face, paste_back=True)
+```
+
 ## Testlər və ölçmələr
 
 ```bash
-python -m pytest tests -q      # 37 test, ~1 s
+python -m pytest tests -q      # 47 test, ~1.7 s
 ```
 
 Testlər insightface/torch/model olmadan işləyir: üzlər kanonik şablondan sintez olunur,
 FLAME isə kiçik saxta `.npz` ilə yoxlanılır. Yoxlanılanlar: miqyas/fırlanma invariansı,
 TPS-in kontrol nöqtələrində dəqiqliyi, similarity proyeksiyası (nəticədə miqyas
-dəyişmir), `strength` monotonluğu, yerdəyişmə limiti, kadrlararası hamarlama,
+dəyişmir), `strength` monotonluğu, yerdəyişmə limiti, anchor-ların fonu sabit saxlaması,
+zaman hamarlamasının baş hərəkətini gecikdirməməsi, rəng harmonizasiyası,
 pipeline və CLI axını.
 
-Performans (bu maşında, tək nüvə, numpy):
+Performans (bu maşında, tək nüvə, numpy; anchor-lar daxil):
 
-| ölçü | plan | warp | cəmi |
-|---|---|---|---|
-| 512×512 | 35 ms | 47 ms | **~83 ms/kadr** |
-| 1024×1024 | 36 ms | 113 ms | **~148 ms/kadr** |
+| ölçü | plan | warp | harmonize | cəmi |
+|---|---|---|---|---|
+| 512×512 | 36 ms | 60 ms | 23 ms | **~120 ms/kadr** |
+| 1024×1024 | 36 ms | 127 ms | 96 ms | **~260 ms/kadr** |
+
+Anchor-sız warp 47 ms (512²) / 114 ms (1024²) — `anchor_scale=0` ilə sürət
+prioriteti seçilə bilər. `TemporalSmoother` kadr başına ~0.09 ms-dir.
 
 ## Limitlər və növbəti addımlar
 
@@ -194,10 +270,14 @@ Performans (bu maşında, tək nüvə, numpy):
    Yanlış 106→68 xəritəsi çənə ölçmələrini səssizcə korlayardı, ona görə modul
    xəta verir və `CallableProvider` ilə başqa detector təklif edir.
 3. **FLAME landmark uyğunluğu** `landmark_embedding` olmadıqda təqribidir.
-4. Növbəti məntiqi addım: bu həndəsi normallaşmanın üzərinə **aşağı denoise-lu
-   diffusion refiner** (FaceID adapter + temporal attention) qoymaq — yəni təklif #4.
-   Həndəsə artıq hazır olduğu üçün refiner yalnız tekstura/işıqla məşğul olur.
-5. Video üçün `smooth_plans` var, amma optical-flow əsaslı maska daşınması hələ yoxdur.
+4. `harmonize_colors` klassik üsuldur (LAB statistikası): ekspoziya/balans fərqini
+   düzəldir, amma işıq **istiqamətini** dəyişmir (məsələn, soldan işıqlanmış üzü
+   sağdan işıqlandırmır). Onun üçün neyral refiner lazımdır — `Refiner` interfeysi
+   hazırdır, model isə bu modula daxil deyil.
+5. Növbəti məntiqi addım: həndəsə + harmonizasiya üzərinə **aşağı denoise-lu
+   diffusion refiner** (FaceID adapter + temporal attention) qoymaq — təklif #4.
+   Həndəsə və rəng artıq hazır olduğu üçün refiner yalnız tekstura/işıqla məşğul olur.
+6. Video üçün `TemporalSmoother` var, amma optical-flow əsaslı maska daşınması hələ yoxdur.
 
 > Eyni şəxsin razılığı olmadan real üzlərdən istifadə etməyin. Repo-nun orijinal
 > müəllifi layihəni məhz bu risklərə görə arxivləyib.

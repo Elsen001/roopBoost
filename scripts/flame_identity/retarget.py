@@ -15,8 +15,8 @@ same on a 100 px and a 1000 px face.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -192,34 +192,121 @@ def blend_plans(
         raise ValueError("weight must be in [0, 1]")
     points = base.landmarks + weight * (extra.landmarks - base.landmarks)
     moved = base.retargeted + weight * (extra.retargeted - base.retargeted)
-    report = base.report
-    report.retargeted = FaceShape(tuple(measure_modes(moved).tolist()))
-    report.distance_after = identity_distance(report.source, report.retargeted)
-    return RetargetPlan(landmarks=points, retargeted=moved, report=report)
+    return _with_displacement(base, moved, landmarks=points)
 
 
-def smooth_plans(plans: Sequence[RetargetPlan], alpha: float = 0.7) -> list:
+def _with_displacement(
+    plan: RetargetPlan,
+    moved: np.ndarray,
+    landmarks: Optional[np.ndarray] = None,
+) -> RetargetPlan:
+    """Return a copy of ``plan`` whose retargeted points are ``moved``.
+
+    A fresh report is created instead of mutating ``plan.report``: smoothed plans
+    must not overwrite the reports of the frames they were built from.
+    """
+    points = plan.landmarks if landmarks is None else np.asarray(landmarks)
+    span = face_span(points)
+    norms = np.linalg.norm(np.asarray(moved) - points, axis=1)
+    shape = FaceShape(tuple(measure_modes(moved).tolist()))
+    report = replace(
+        plan.report,
+        retargeted=shape,
+        distance_after=identity_distance(plan.report.source, shape),
+        mean_displacement_px=float(np.mean(norms) * span),
+        max_displacement_px=float(np.max(norms) * span),
+    )
+    return RetargetPlan(landmarks=points, retargeted=np.asarray(moved), report=report)
+
+
+@dataclass
+class TemporalSmoother:
+    """Frame-to-frame stabiliser for the *displacement field*.
+
+    Smoothing absolute coordinates is wrong for video: when the head moves, the
+    warp lags one or two frames behind and the whole face visibly "swims".  The
+    displacement ``retargeted - landmarks`` is what must be stable -- it encodes
+    the identity change, not the camera motion -- so only that field is filtered.
+    Head motion then passes through untouched.
+
+    Parameters
+    ----------
+    alpha:
+        Memory of the exponential moving average.  ``0.7`` keeps ~3 frames,
+        ``0.9`` ~10 frames.  ``1.0`` freezes the first displacement.
+    velocity:
+        Optional lead term in ``0..1``.  Part of the last change is extrapolated
+        before mixing, which removes the lag of a plain EMA on fast motion.
+        ``0`` disables it (no overshoot).
+    max_step:
+        Hard cap on how much the displacement may change in one frame, in
+        canonical units (``1.0`` ~ inter-ocular distance).  Protects against a
+        single bad detection whipping the face sideways.  ``None`` disables.
+    """
+
+    alpha: float = 0.7
+    velocity: float = 0.0
+    max_step: Optional[float] = 0.05
+    _state: Optional[np.ndarray] = field(default=None, repr=False)
+    _previous: Optional[np.ndarray] = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        self._validate()
+
+    def _validate(self) -> None:
+        if not 0.0 < self.alpha <= 1.0:
+            raise ValueError("alpha must be in (0, 1]")
+        if not 0.0 <= self.velocity <= 1.0:
+            raise ValueError("velocity must be in [0, 1]")
+        if self.max_step is not None and self.max_step <= 0:
+            raise ValueError("max_step must be positive or None")
+
+    def reset(self) -> None:
+        """Forget the history (e.g. when the clip or the source identity changes)."""
+        self._state = None
+        self._previous = None
+
+    def smooth(self, plan: RetargetPlan) -> RetargetPlan:
+        """Return a stabilised copy of ``plan``; keeps internal state per call."""
+        measured = np.asarray(plan.retargeted, dtype=np.float64) - np.asarray(
+            plan.landmarks, dtype=np.float64
+        )
+        if self._state is None or self._state.shape != measured.shape:
+            self._state = measured.copy()
+            self._previous = measured.copy()
+            return plan
+
+        predicted = self._state + self.velocity * (self._state - self._previous)
+        state = self.alpha * predicted + (1.0 - self.alpha) * measured
+
+        if self.max_step is not None:
+            step = state - self._state
+            lengths = np.linalg.norm(step, axis=1)
+            too_far = lengths > self.max_step
+            if np.any(too_far):
+                state = state.copy()
+                state[too_far] = self._state[too_far] + step[too_far] * (
+                    self.max_step / lengths[too_far]
+                )[:, None]
+
+        self._previous = self._state
+        self._state = state
+        return _with_displacement(plan, plan.landmarks + state)
+
+
+def smooth_plans(
+    plans: Sequence[RetargetPlan],
+    alpha: float = 0.7,
+    *,
+    velocity: float = 0.0,
+    max_step: Optional[float] = 0.05,
+) -> list:
     """Exponential moving average over consecutive frames of a clip.
 
     Landmark wobble between frames is the main source of the "crawling" look in
-    geometry-driven swaps; ``alpha = 0.7`` keeps ~3 frames of memory.
+    geometry-driven swaps; ``alpha = 0.7`` keeps ~3 frames of memory.  Only the
+    displacement is filtered, so head motion is not delayed (see
+    :class:`TemporalSmoother`).
     """
-    if not plans:
-        return []
-    if not 0.0 < alpha <= 1.0:
-        raise ValueError("alpha must be in (0, 1]")
-    smoothed = [plans[0]]
-    for plan in plans[1:]:
-        previous = smoothed[-1]
-        if previous.retargeted.shape != plan.retargeted.shape:
-            smoothed.append(plan)
-            continue
-        moved = (
-            alpha * np.asarray(previous.retargeted)
-            + (1.0 - alpha) * np.asarray(plan.retargeted)
-        )
-        report = plan.report
-        report.retargeted = FaceShape(tuple(measure_modes(moved).tolist()))
-        report.distance_after = identity_distance(report.source, report.retargeted)
-        smoothed.append(RetargetPlan(plan.landmarks, moved, report))
-    return smoothed
+    smoother = TemporalSmoother(alpha=alpha, velocity=velocity, max_step=max_step)
+    return [smoother.smooth(plan) for plan in plans]

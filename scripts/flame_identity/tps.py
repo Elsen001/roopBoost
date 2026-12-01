@@ -2,8 +2,12 @@
 
 A TPS is the natural interpolant for landmark-driven face deformation: it is
 exact at the control points, smooth in between, and needs no mesh topology.
-Only the face region is composited back, so wild extrapolation outside the
-convex hull of the landmarks never reaches the output image.
+
+A spline fitted on the 68 landmarks alone has nothing to hold it down outside the
+face, so it extrapolates: the background beside the jaw bends and the hairline
+stretches.  :func:`boundary_anchors` adds a ring of *fixed* points outside the
+face which the spline passes through unchanged, so the deformation decays to zero
+before it reaches the frame edge.
 """
 
 from __future__ import annotations
@@ -17,6 +21,33 @@ import numpy as np
 def _kernel(r2: np.ndarray) -> np.ndarray:
     """TPS radial basis ``U(r) = r^2 * log(r)`` evaluated from squared radii."""
     return 0.5 * r2 * np.log(r2 + 1e-12)
+
+
+def boundary_anchors(
+    points: Sequence[Sequence[float]],
+    scale: float = 1.35,
+    count: int = 12,
+) -> np.ndarray:
+    """Elliptical ring around the face, used as *fixed* spline control points.
+
+    The ring is the bounding ellipse of ``points`` scaled by ``scale`` (1.35 puts
+    it just outside the jaw/forehead contour).  Mapping it to itself pins the
+    spline there, which is what stops the warp from bending the background.
+
+    ``scale <= 1`` would place the ring inside the face and flatten the very
+    deformation we want, so it is rejected.
+    """
+    if count < 8:
+        raise ValueError("a boundary ring needs at least 8 points")
+    if scale <= 1.0:
+        raise ValueError(f"anchor scale must be > 1, got {scale}")
+
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    centre = 0.5 * (pts.min(axis=0) + pts.max(axis=0))
+    half = np.maximum(0.5 * (pts.max(axis=0) - pts.min(axis=0)), 1e-6)
+    angles = np.linspace(0.0, 2.0 * np.pi, int(count), endpoint=False)
+    offsets = np.stack([np.cos(angles), np.sin(angles)], axis=1) * half * scale
+    return centre + offsets
 
 
 class ThinPlateSpline:
@@ -75,6 +106,60 @@ class ThinPlateSpline:
         return _kernel(r2) @ self.weights + design @ self.affine
 
 
+def _anchor_rings(points: np.ndarray, scale: float) -> np.ndarray:
+    """Two concentric pin rings.
+
+    One ring pins the spline at its own radius, but the polynomial term still
+    extrapolates linearly beyond it.  A second, wider ring freezes that term too,
+    so the background barely moves at 3-4x the face width instead of drifting
+    with the face's scale change.
+    """
+    return np.vstack(
+        [boundary_anchors(points, scale * ratio) for ratio in (1.0, 1.4)]
+    )
+
+
+def _spline(
+    src_points: Sequence[Sequence[float]],
+    dst_points: Sequence[Sequence[float]],
+    anchor_scale: float,
+    reference: Optional[Sequence[Sequence[float]]] = None,
+) -> ThinPlateSpline:
+    """Fit ``src -> dst`` with optional rings of pinned points.
+
+    Image warps and point warps must use the *same* control set, otherwise the
+    five keypoints used by inswapper would drift relative to the pixels.  The
+    rings are therefore always derived from ``reference`` (the retargeted
+    landmarks) and mapped to themselves.
+    """
+    src = np.asarray(src_points, dtype=np.float64)
+    dst = np.asarray(dst_points, dtype=np.float64)
+    if anchor_scale and anchor_scale > 1.0:
+        rings = _anchor_rings(
+            np.asarray(reference if reference is not None else dst, dtype=np.float64),
+            anchor_scale,
+        )
+        src = np.vstack([src, rings])
+        dst = np.vstack([dst, rings])
+    return ThinPlateSpline(src, dst)
+
+
+def warp_points(
+    src_points: Sequence[Sequence[float]],
+    dst_points: Sequence[Sequence[float]],
+    points: Sequence[Sequence[float]],
+    anchor_scale: float = 1.35,
+) -> np.ndarray:
+    """Forward-map ``points`` with the same deformation :func:`warp_image` applies.
+
+    Use this for the 5 keypoints / bounding box of an already-detected face: the
+    swapper needs them in the *warped* frame, and re-running the detector would
+    cost a full SCRFD + ArcFace pass per frame.
+    """
+    spline = _spline(src_points, dst_points, anchor_scale)
+    return spline.transform(points)
+
+
 def warp_image(
     image: np.ndarray,
     src_points: Sequence[Sequence[float]],
@@ -84,6 +169,7 @@ def warp_image(
     dilation: float = 0.02,
     interpolation: int = cv2.INTER_CUBIC,
     mask_points: Optional[Sequence[Sequence[float]]] = None,
+    anchor_scale: float = 1.35,
 ) -> np.ndarray:
     """Move the region bounded by ``dst_points`` toward ``src_points``.
 
@@ -93,6 +179,11 @@ def warp_image(
 
     ``feather`` and ``margin`` are fractions of the landmark span (face width),
     which keeps the look resolution independent.
+
+    ``anchor_scale > 1`` fits the spline through two concentric rings of fixed
+    points at 1x and 1.4x that distance (see :func:`boundary_anchors`), which
+    keeps the background and hair rigid.  ``0`` disables the rings and restores
+    the old free-extrapolation behaviour.
     """
     img = np.asarray(image)
     if img.ndim not in (2, 3):
@@ -118,7 +209,7 @@ def warp_image(
     if x1 - x0 < 4 or y1 - y0 < 4:
         raise ValueError("face region falls outside the image")
 
-    tps = ThinPlateSpline(dst, src)
+    tps = _spline(dst, src, anchor_scale, reference=dst)
 
     # Evaluating the spline per output pixel dominates the cost (O(W*H*N) RBF
     # terms).  The map is very smooth, so compute it on a coarse grid and

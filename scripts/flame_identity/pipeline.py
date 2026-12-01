@@ -26,6 +26,7 @@ from PIL import Image
 
 from .extractors import InsightFaceProvider, LandmarkProvider
 from .flame import FlameFit, FlameModel, shape_from_flame
+from .harmonize import Refiner
 from .landmarks import shape_from_points, validate_landmarks
 from .retarget import RetargetPlan, plan_retarget
 from .tps import warp_image
@@ -71,6 +72,19 @@ class RetargetResult:
 
     def as_array(self) -> np.ndarray:
         return np.asarray(self.image)
+
+    def refine(self, refiner: Refiner, **kwargs: Any) -> "RetargetResult":
+        """Run a colour/relighting refiner over the result.
+
+        ``mask_points`` defaults to the plan's retargeted landmarks, so a refiner
+        such as :class:`~scripts.flame_identity.harmonize.ColorHarmonizer` only
+        touches the face.  Pass ``mask_points=`` (or ``mask=``) to override.
+        """
+        mask_points = kwargs.pop("mask_points", self.plan.retargeted)
+        refined = refiner(self.as_array(), mask_points=mask_points, **kwargs)
+        return RetargetResult(
+            Image.fromarray(np.asarray(refined)), self.report, self.plan
+        )
 
 
 def _json_payload(path: Path) -> Any:
@@ -154,6 +168,7 @@ def retarget_identity_geometry(
     face_index: int = 0,
     strength: float = 0.6,
     feather: float = 0.25,
+    anchor_scale: float = 1.35,
     modes: Sequence[str] = MODES,
     flame_model: Optional[FlameModel] = None,
     flame_model_path: Optional[str | Path] = None,
@@ -189,5 +204,6 @@ def retarget_identity_geometry(
         src_points=plan.landmarks,
         dst_points=plan.retargeted,
         feather=feather,
+        anchor_scale=anchor_scale,
     )
     return RetargetResult(Image.fromarray(warped), plan.report, plan)

@@ -33,6 +33,13 @@ from .flame import (
     load_flame_identity,
     shape_from_flame,
 )
+from .harmonize import (
+    CallableRefiner,
+    ColorHarmonizer,
+    Refiner,
+    harmonize_colors,
+    mask_from_points,
+)
 from .landmarks import (
     TEMPLATE_68,
     face_span,
@@ -48,8 +55,14 @@ from .pipeline import (
     retarget_identity_geometry,
     to_rgb_array,
 )
-from .retarget import RetargetPlan, plan_retarget, retarget_landmarks, smooth_plans
-from .tps import ThinPlateSpline, warp_image
+from .retarget import (
+    RetargetPlan,
+    TemporalSmoother,
+    plan_retarget,
+    retarget_landmarks,
+    smooth_plans,
+)
+from .tps import ThinPlateSpline, boundary_anchors, warp_image, warp_points
 from .types import (
     MODE_WEIGHTS,
     MODES,
@@ -67,6 +80,8 @@ __all__ = [
     "TEMPLATE_68",
     "ArrayProvider",
     "CallableProvider",
+    "CallableRefiner",
+    "ColorHarmonizer",
     "FaceShape",
     "FlameFit",
     "FlameIdentityError",
@@ -76,17 +91,22 @@ __all__ = [
     "LandmarkProvider",
     "LandmarksUnavailable",
     "ModelNotFound",
+    "Refiner",
     "RetargetPlan",
     "RetargetReport",
     "RetargetResult",
+    "TemporalSmoother",
     "ThinPlateSpline",
+    "boundary_anchors",
     "detect_landmarks",
     "extract_source_shape",
     "face_span",
     "find_flame_model",
     "get_provider",
+    "harmonize_colors",
     "identity_distance",
     "load_flame_identity",
+    "mask_from_points",
     "measure_modes",
     "normalize_landmarks",
     "plan_retarget",
@@ -98,4 +118,5 @@ __all__ = [
     "to_rgb_array",
     "validate_landmarks",
     "warp_image",
+    "warp_points",
 ]

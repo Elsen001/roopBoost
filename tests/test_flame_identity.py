@@ -12,13 +12,18 @@ from PIL import Image
 
 from scripts.flame_identity import (
     ArrayProvider,
+    ColorHarmonizer,
     FaceShape,
     FlameFit,
     FlameModel,
+    RetargetResult,
     ThinPlateSpline,
+    boundary_anchors,
     detect_landmarks,
     extract_source_shape,
+    harmonize_colors,
     identity_distance,
+    mask_from_points,
     measure_modes,
     normalize_landmarks,
     plan_retarget,
@@ -28,6 +33,7 @@ from scripts.flame_identity import (
     smooth_plans,
     to_rgb_array,
     warp_image,
+    warp_points,
 )
 from scripts.flame_identity.landmarks import (
     TEMPLATE_68,
@@ -471,3 +477,166 @@ def test_flame_model_missing_file_raises(tmp_path):
 
     with pytest.raises(ModelNotFound):
         FlameModel(tmp_path / "does_not_exist.npz")
+
+
+# --------------------------------------------------------------------------- #
+# boundary anchors (background protection)
+# --------------------------------------------------------------------------- #
+def test_anchors_pin_the_ring_and_protect_the_background():
+    src = make_face()
+    centre = 0.5 * (src[:, 0].min() + src[:, 0].max())
+    dst = src.copy()
+    dst[:, 0] = centre + (src[:, 0] - centre) * 1.12  # widen the face
+
+    # The ring itself is a control set, so it must be fixed to machine accuracy.
+    ring = boundary_anchors(dst, scale=1.35)
+    pinned = warp_points(src, dst, ring, anchor_scale=1.35)
+    assert float(np.abs(pinned - ring).max()) < 1e-3
+
+    # Just outside the composite boundary (hair / ears) the drift must collapse.
+    band = boundary_anchors(dst, scale=1.6)
+    anchored = warp_points(src, dst, band, anchor_scale=1.35)
+    free = warp_points(src, dst, band, anchor_scale=0.0)
+
+    drift_anchored = float(np.abs(anchored - band).max())
+    drift_free = float(np.abs(free - band).max())
+
+    assert drift_free > 5.0, "the free spline should leak into the background"
+    assert drift_anchored < 0.2 * drift_free
+    assert drift_anchored < 0.02 * face_span(dst)
+
+
+def test_anchors_keep_the_landmarks_exact():
+    src = make_face()
+    dst = src.copy()
+    dst[:, 1] += 5.0
+
+    np.testing.assert_allclose(warp_points(src, dst, src), dst, atol=1e-6)
+
+
+def test_warp_image_accepts_anchors_and_still_masks_the_face():
+    img = synthetic_image()
+    src = make_face()
+    centre = 0.5 * (src[:, 0].min() + src[:, 0].max())
+    dst = src.copy()
+    dst[:, 0] = centre + (src[:, 0] - centre) * 1.1
+
+    anchored = warp_image(img, src, dst, anchor_scale=1.35)
+    free = warp_image(img, src, dst, anchor_scale=0.0)
+
+    assert anchored.shape == img.shape
+    assert not np.array_equal(anchored, free)
+    np.testing.assert_array_equal(anchored[:10, :10], img[:10, :10])
+
+
+# --------------------------------------------------------------------------- #
+# temporal smoothing
+# --------------------------------------------------------------------------- #
+def test_temporal_smoother_does_not_lag_head_motion():
+    base = make_face()
+    source = shape_from_points(make_face(x_stretch=1.15))
+    plans = [
+        plan_retarget(base + np.array([4.0 * i, -3.0 * i]), source, strength=0.8)
+        for i in range(6)
+    ]
+
+    smoothed = smooth_plans(plans, alpha=0.7, max_step=None)
+
+    for raw, sm in zip(plans, smoothed):
+        # Translation is camera motion, not identity: it must pass through 1:1.
+        np.testing.assert_allclose(
+            sm.retargeted - sm.landmarks,
+            raw.retargeted - raw.landmarks,
+            atol=1e-9,
+        )
+
+
+def test_temporal_smoother_caps_the_step_and_keeps_the_first_frame():
+    target = make_face()
+    a = shape_from_points(make_face(x_stretch=1.25))
+    b = shape_from_points(make_face(x_stretch=0.8))
+    plans = [
+        plan_retarget(target, a, strength=1.0),
+        plan_retarget(target, b, strength=1.0),
+    ]
+
+    free = smooth_plans(plans, alpha=0.8, max_step=None)
+    capped = smooth_plans(plans, alpha=0.8, max_step=1e-3)
+
+    change_free = float(np.linalg.norm(free[1].retargeted - free[0].retargeted))
+    change_capped = float(np.linalg.norm(capped[1].retargeted - capped[0].retargeted))
+
+    assert change_free > 10.0
+    assert change_capped < 0.1 * change_free
+    np.testing.assert_allclose(plans[0].retargeted, free[0].retargeted)
+
+
+def test_smoothing_does_not_mutate_input_reports():
+    target = make_face()
+    a = shape_from_points(make_face(x_stretch=1.2))
+    b = shape_from_points(make_face(x_stretch=0.85))
+    plans = [plan_retarget(target, a if i % 2 else b, strength=1.0) for i in range(4)]
+
+    before = [plan.report.distance_after for plan in plans]
+    smoothed = smooth_plans(plans, alpha=0.5)
+
+    assert [plan.report.distance_after for plan in plans] == before
+    # Frame 0 is returned untouched on purpose; later frames get fresh reports.
+    assert all(
+        sm.report is not raw.report for sm, raw in zip(smoothed[1:], plans[1:])
+    )
+
+
+# --------------------------------------------------------------------------- #
+# colour / lighting harmonisation
+# --------------------------------------------------------------------------- #
+def test_harmonize_matches_the_reference_frame():
+    img = synthetic_image()
+    pts = make_face()
+    mask = mask_from_points(pts, img.shape)
+    inner = mask > 127
+    assert inner.sum() > 1000
+
+    shifted = img.copy()
+    shifted[inner] = np.clip(
+        shifted[inner].astype(np.int16) + 40, 0, 255
+    ).astype(np.uint8)
+
+    out = harmonize_colors(shifted, pts, reference=img, strength=1.0)
+
+    before = float(np.abs(shifted[inner].astype(int) - img[inner].astype(int)).mean())
+    after = float(np.abs(out[inner].astype(int) - img[inner].astype(int)).mean())
+    assert before > 20.0
+    assert after < 0.4 * before
+    # Nothing outside the mask may move.
+    np.testing.assert_array_equal(out[mask == 0], shifted[mask == 0])
+
+
+def test_harmonize_zero_strength_is_a_noop():
+    img = synthetic_image()
+    out = harmonize_colors(img, make_face(), reference=img, strength=0.0)
+    np.testing.assert_array_equal(out, img)
+
+
+def test_harmonize_rejects_a_mismatched_reference():
+    img = synthetic_image()
+    with pytest.raises(ValueError, match="same size"):
+        harmonize_colors(img, make_face(), reference=img[:100, :100])
+
+
+def test_result_refine_only_touches_the_face():
+    img = synthetic_image()
+    target = make_face()
+    source = shape_from_points(make_face(x_stretch=1.18))
+
+    result = retarget_identity_geometry(
+        img, source, provider=ArrayProvider(target), strength=0.8
+    )
+    refined = result.refine(ColorHarmonizer(strength=0.5), reference=img)
+
+    assert isinstance(refined, RetargetResult)
+    assert refined.report is result.report
+    assert refined.image.size == result.image.size
+    np.testing.assert_array_equal(
+        np.asarray(refined.image)[:6, :6], result.as_array()[:6, :6]
+    )

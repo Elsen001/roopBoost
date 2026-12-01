@@ -87,7 +87,9 @@ def mask_from_points(
     return mask
 
 
-def _to_lab(image: np.ndarray) -> np.ndarray:
+def _to_lab(image: np.ndarray, color_order: str = "rgb") -> np.ndarray:
+    if color_order not in ("rgb", "bgr"):
+        raise ValueError(f"color_order must be 'rgb' or 'bgr', got {color_order!r}")
     img = np.asarray(image)
     if img.dtype != np.uint8:
         raise ValueError(f"expected uint8 image, got {img.dtype}")
@@ -95,7 +97,8 @@ def _to_lab(image: np.ndarray) -> np.ndarray:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
     if img.ndim != 3 or img.shape[2] != 3:
         raise ValueError(f"expected HxWx3 image, got {img.shape}")
-    return cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
+    code = cv2.COLOR_BGR2LAB if color_order == "bgr" else cv2.COLOR_RGB2LAB
+    return cv2.cvtColor(img, code).astype(np.float32)
 
 
 def _stats(
@@ -116,6 +119,7 @@ def harmonize_colors(
     strength: float = 0.6,
     feather: float = 0.08,
     max_gain: float = 0.15,
+    color_order: str = "rgb",
 ) -> np.ndarray:
     """Match the colour statistics of a region to ``reference`` (in LAB).
 
@@ -127,6 +131,11 @@ def harmonize_colors(
     the face instead (mostly hair and background) silently drags the skin towards
     the background colour, which is worse than doing nothing.
 
+    ``color_order`` describes the channel order of both arrays: ``"rgb"``
+    (Pillow / the pipeline) or ``"bgr"`` (OpenCV frames).  Swapping it by mistake
+    does not crash -- it just corrects the wrong chromatic axis -- so state it
+    explicitly in OpenCV pipelines.
+
     ``max_gain`` clamps how much the per-channel standard deviation may change
     (0.15 = +-15 %), which keeps a noisy reference from flattening the skin.
     """
@@ -135,7 +144,7 @@ def harmonize_colors(
     if max_gain < 0:
         raise ValueError("max_gain must be >= 0")
 
-    lab = _to_lab(image)
+    lab = _to_lab(image, color_order)
     if strength == 0.0:
         return np.asarray(image).copy()
 
@@ -156,7 +165,7 @@ def harmonize_colors(
         raise ValueError("face mask is empty")
     current_mean, current_std = current
 
-    ref_lab = _to_lab(reference)
+    ref_lab = _to_lab(reference, color_order)
     if ref_lab.shape != lab.shape:
         raise ValueError("reference must have the same size as the image")
     target = _stats(ref_lab, inner)
@@ -170,8 +179,9 @@ def harmonize_colors(
     corrected = (lab - current_mean) * gain + target_mean
 
     alpha = (mask.astype(np.float32) / 255.0)[..., None]
+    back = cv2.COLOR_LAB2BGR if color_order == "bgr" else cv2.COLOR_LAB2RGB
     corrected_rgb = cv2.cvtColor(
-        np.clip(corrected, 0.0, 255.0).astype(np.uint8), cv2.COLOR_LAB2RGB
+        np.clip(corrected, 0.0, 255.0).astype(np.uint8), back
     ).astype(np.float32)
 
     # Composite in RGB, not LAB: where alpha is zero the output must be bit-exact
@@ -193,6 +203,7 @@ class ColorHarmonizer:
     strength: float = 0.6
     feather: float = 0.08
     max_gain: float = 0.15
+    color_order: str = "rgb"
 
     def __call__(
         self,
@@ -211,4 +222,5 @@ class ColorHarmonizer:
             strength=self.strength,
             feather=self.feather,
             max_gain=self.max_gain,
+            color_order=self.color_order,
         )

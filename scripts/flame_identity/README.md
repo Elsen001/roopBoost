@@ -125,7 +125,15 @@ məcburi referansla bağlayır:
 ```python
 swapped = ...                      # inswapper çıxışı
 fixed = harmonize_colors(swapped, face_points, reference=target_frame, strength=0.6)
+
+# OpenCV kadrları BGR-dir — kanal sırasını mütləq bildirin:
+fixed_bgr = harmonize_colors(
+    frame_bgr, face_points, reference=pre_swap_bgr, strength=0.6, color_order="bgr"
+)
 ```
+
+`color_order` səhv verilsə proqram çökmür — sadəcə **yanlış rəng oxunu** düzəldir
+(a/b kanalları yerini dəyişir). Ona görə OpenCV pipeline-ında açıq şəkildə yazılmalıdır.
 
 Ölçmə (süni "yapışdırılmış üz", rəng fərqi orta piksel): **20.3 → 4.05**.
 

@@ -624,6 +624,26 @@ def test_harmonize_rejects_a_mismatched_reference():
         harmonize_colors(img, make_face(), reference=img[:100, :100])
 
 
+def test_harmonize_accepts_bgr_frames():
+    rgb = synthetic_image()
+    pts = make_face()
+    inner = mask_from_points(pts, rgb.shape) > 127
+    shifted = rgb.copy()
+    shifted[inner] = np.clip(
+        shifted[inner].astype(np.int16) + 40, 0, 255
+    ).astype(np.uint8)
+
+    expected = harmonize_colors(shifted, pts, reference=rgb, strength=1.0)
+
+    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    bgr_shifted = np.ascontiguousarray(shifted[:, :, ::-1])
+    got = harmonize_colors(
+        bgr_shifted, pts, reference=bgr, strength=1.0, color_order="bgr"
+    )
+
+    np.testing.assert_allclose(got[:, :, ::-1], expected, atol=1)
+
+
 def test_result_refine_only_touches_the_face():
     img = synthetic_image()
     target = make_face()

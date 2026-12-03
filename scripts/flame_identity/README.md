@@ -247,10 +247,287 @@ face.kps = warp_points(plan.landmarks, plan.retargeted, face.kps).astype("float3
 frame = swapper.get(frame, face, source_face, paste_back=True)
 ```
 
+## 6. Çox-şəkilli identity fusion
+
+Tək ön şəkil yan dönmələrdə zəifləyir. `identity_fusion.py` 2–4 mənbə görünüşünü
+həm ArcFace embedding, həm də 10 ölçüsüz forma deskriptoru səviyyəsində birləşdirir:
+
+```python
+from scripts.flame_identity import fuse_source_embeddings, fuse_source_shapes
+
+texture = fuse_source_embeddings([front, left, right])   # normed_embedding ortalaması
+geometry = fuse_source_shapes([front, left, right])      # 10 mode-un robust ortalaması
+
+print(texture.embedding.shape, texture.mean_similarity, texture.outliers)
+print(geometry.shape.as_dict(), geometry.spread, geometry.outliers)
+```
+
+Embedding-lər əvvəlcə L2-normalizasiya olunur, sonra çəkili ortalama götürülür və
+yenidən normalizasiya edilir. Robust rejim hər mənbənin cari fused istiqamətə
+oxşarlığına görə çəki verir; səhv deteksiya və ya ekstrem profil avtomatik
+zəiflədilir. `robust=False` sadə ortalamanı qaytarır.
+
+`swap_face` artıq bu yolu dəstəkləyir:
+
+```python
+result = swap_face(
+    front, target,
+    model="inswapper_128.onnx",
+    source_images=[left, right],   # 2-4 əlavə görünüş
+)
+```
+
+## 7. Oklüziya və saç/eynək qoruması
+
+`parsing.py` 19 sinifli `face_parser.onnx` (BiSeNet / CelebAMask-HQ) label map-ını
+kompozit maskasına çevirir. Yalnız dəri, göz, qaş (və istəyə görə dodaq) üzərində
+swap saxlanılır; saç, eynək, papaq, paltar və fon orijinal kadrdan **bit-exact**
+qaytarılır:
+
+```python
+from scripts.flame_identity import OnnxFaceParser, composite_with_parsing
+
+parser = OnnxFaceParser("models/roop/face_parser.onnx")
+fixed = composite_with_parsing(
+    swapped_rgb, original_rgb, parser,
+    include_lips=True,      # False -> dodaqlar orijinal qalır
+    include_neck=False,
+)
+```
+
+`build_swap_mask` / `protect_occlusions` ayrıca istifadə oluna bilər. ONNX runtime
+yoxdursa, əvvəlcədən hesablanmış `labels` array-i ilə eyni funksiya işləyir.
+
+## 8. 128 limitini aşmaq: 256/512 swapper + sürətli refiner
+
+`onnx_model_input_size` / `describe_swapper_model` modelin native giriş ölçüsünü
+oxuyur; `select_swapper_model` mövcud modellərdən ən yüksək qətnaməli olanı seçir.
+`inswapper_128` üçün ikinci yol — yalnız üz crop-u üzərində 2–4 addımlıq yüngül
+diffusion refiner:
+
+```python
+from scripts.flame_identity import DiffusionRefiner, FaceCropRefiner
+
+refiner = FaceCropRefiner(
+    DiffusionRefiner(pipe, steps=4, strength=0.25, guidance=0.0),
+    crop_size=512,
+    padding=0.35,
+)
+fixed = refiner(swapped_rgb, mask_points=face_landmarks, reference=target_rgb)
+```
+
+`FaceCropRefiner` üzün ətrafında kvadrat crop götürür, 512-yə qaldırır, refiner-i
+işlədir və feathered maska ilə geri kompozit edir; crop-dan kənar pikselə toxunmur.
+`DiffusionRefiner` istənilən `pipeline(image=..., prompt=..., num_inference_steps=...)`
+callable-ını qəbul edir; FaceID/IP-Adapter parametrləri `pipeline_kwargs` ilə ötürülür.
+
+## 9. Embedding əsaslı tracking + async pipeline
+
+`tracking.py` çoxüzlü videoda indeks yerinə `face.embedding` oxşarlığı ilə şəxsi
+izləyir. Hər `FaceTrack` öz `TemporalSmoother`-inə malikdir, yəni iki şəxsin
+həndəsi filtri heç vaxt qarışmır:
+
+```python
+from scripts.flame_identity import EmbeddingTracker, FaceObservation
+
+tracker = EmbeddingTracker(similarity_threshold=0.35, max_age=15)
+for frame in video:
+    matches = tracker.update([
+        FaceObservation(bbox=face.bbox, embedding=face.normed_embedding)
+        for face in detector(frame)
+    ])
+    for match in matches:
+        if match.track.track_id != wanted_track:
+            continue
+        plan = plan_retarget(match.observation.landmarks, source_shape)
+        plan = tracker.smooth_plan(match.track.track_id, plan)
+        frame = warp_image(frame, plan.landmarks, plan.retargeted)
+```
+
+`async_pipeline.py` kamera/ video producer-i ilə neural swap-ı üst-üstə salır.
+`max_pending` dolanda ən köhnə gözləyən kadr atılır və `dropped` sayğacı artır;
+nəticələr submission sequence-i daşıyır:
+
+```python
+from scripts.flame_identity import AsyncPipeline
+
+pipeline = AsyncPipeline(process_frame, max_pending=2, result_history=8)
+for frame in camera:
+    pipeline.submit(frame)
+    for done in pipeline.drain():
+        if done.ok:
+            show(done.value)
+pipeline.close()
+```
+
+## 10. Kamera xarakteristikalarının klonlanması
+
+Swap olunmuş üz adətən hədəf kadrdan **daha kəskin** və **daha təmiz** olur: mənbə
+fotosu yaxşı işıqda çəkilib, hədəf isə video-kadr, yüngül fokus bulanıqlığı və sensor
+grain-i daşıyır. `camera.py` hədəfin "kamera imzasını" ölçüb swap-a köçürür:
+
+```python
+from scripts.flame_identity import CameraMatcher, measure_camera_profile
+
+profile = measure_camera_profile(target_rgb, mask_points=face_points)
+print(profile.as_dict())
+# {'sharpness': 12.3, 'noise_sigma': 0.34, 'motion_angle': 58.1,
+#  'motion_length': 15.6, 'motion_strength': 1.78, 'contrast': 2.95}
+
+fixed = CameraMatcher(seed=0)(swapped_rgb, reference=target_rgb,
+                              mask_points=face_points)
+```
+
+Üç ölçmə modeli:
+
+- **Kəskinlik** — maska daxilində Laplacian dispersiyası (0..255 şkalası).
+- **Hərəkət bulanıqlığı** — istiqamətli törəmə `cos θ·gx + sin θ·gy` dispersiyası
+  hərəkət istiqamətində **ən kiçikdir**. 3° addımla skan edilib parabola ilə
+  dəqiqləşdirilir; dipin dərinliyi (anizotropiya) bulanıqlığın uzunluğunu verir.
+  İzotrop defokus əyri düzdür, ona görə uzunluq `0` qaytarılır.
+- **Sensor grain** — Immerkaer operatoru `[[1,-2,1],[-2,4,-2],[1,-2,1]]`; ağ Gauss
+  səsi üçün cavab `6σ/√(π/2)`-dir, yəni mütləq sigma alınır. Yalnız aşağı qradiyentli
+  dəri pikselləri hesablanır.
+
+Uyğunlaşdırma **nisbi**dir: kəskinlik fərqi bisection ilə Gauss bulanıqlığı artıraraq
+bağlanır (maksimum `max_sigma`), grain isə `√(σ_hədəf² − σ_cari²)` qədər əlavə olunur.
+Ona görə "hədəf nə qədər yumşaqdırsa, o qədər yumşalt" işləyir, sabit sigma yox.
+
+Ölçmə: 15 px hərəkət bulanıqlığında bucaq xətası **< 8°**, uzunluq 15.1–16.2 px;
+kəskinlik 39.8 → **8.55** (hədəf 7.99). Maska xaricində piksel **bit-exact** qalır.
+`seed` verildikdə hər çağırış eyni grain ardıcıllığını başladır (stil şəkilləri/test),
+`seed=None` olduqda generator davam edir (videoda grain kadrdan kadra dəyişir).
+
+## 11. Fiziki işıqlandırma (spherical harmonics)
+
+`harmonize_colors` yalnız ekspozisiya/balansı düzəldir, işığın **istiqamətini** yox.
+`relight.py` üz səthinin normal xəritəsini qurub hədəfin işığını 9 əmsallı real
+spherical harmonics ilə təxmin edir (Ramamoorthi–Hanrahan):
+
+```python
+from scripts.flame_identity import estimate_light, relight
+
+light = estimate_light(target_rgb, face_points)      # direction, intensity, confidence
+fixed = relight(swapped_rgb, light, face_points, strength=0.7)
+```
+
+Normal xəritə 68 landmark-dan analitik Gauss günbəzi kimi qurulur (ürək sahəsi
+daha qabarıq, kənarlar sıfıra enir), 9 SH bazisi `[Y00, Y1-1, Y10, Y11, Y2-2..Y22]`
+üzərində ən kiçik kvadratlar həlli verir. Körpü **yalnız L kanalına** tətbiq olunur
+və `max_gain` ilə kəsilir, ona görə dəri rəngi "yanmır". Maska xarici toxunulmur.
+
+`SphericalHarmonicsRelighter` eyni işi `Refiner` kimi təqdim edir. Neyral yol üçün
+`ICLightRelighter` istənilən `pipeline(image=..., **kwargs)` callable-ını sarır və
+hədəf kadrı `reference_image` kimi ötürür; model ağırlıqları bu repoda deyil.
+
+Ölçmə: soldan işıqlanmış süni kadrda istiqamət `(+1.0, 0.05, 0.05)`, güvən 0.97;
+boz üzdə orta parlaqlıq dəyişməsi **10.6**, aralıq `[−36, +35]`, maska xarici dəyişmir.
+
+## 12. Optical-flow ilə temporal sabitlik
+
+`TemporalSmoother` yalnız **koordinat** titrəməsini kəsir; refiner hər kadrda dərini
+bir az fərqli çəkdiyi üçün **tekstura qaynaması** qalır. `temporal.py` əvvəlki kadrın
+swap-ını cari kadra optical flow ilə daşıyıb yüngül qarışdırır:
+
+```python
+from scripts.flame_identity import CrossFrameRefiner
+
+refiner = CrossFrameRefiner(weight=0.4, method="dis")
+for frame, original in clip:
+    stable = refiner(frame, reference=original, mask_points=points)
+```
+
+Flow **orijinal** kadrlar arasında hesablanır (swap olunmuş dəri flow-u korlayır).
+DIS default-dur, `method="farneback"` və ya xarici `raft=` callable-ı da işləyir;
+heç biri model endirmir. OpenCV konvensiyası `prev(x) → cur(x + flow)` olduğu üçün
+geri çağırış `grid − flow` ilə aparılır. `weight=0` no-op, `1` ilk kadrı dondurur;
+klip/identity dəyişəndə `reset()` çağırın.
+
+4–8 kadrlıq **temporal attention** modeli üçün pəncərə meneceri var — kadrlar tək-tək
+yox, qrupla verilir, heç bir kadr iki dəfə emal olunmur:
+
+```python
+from scripts.flame_identity import temporal_attention_refine
+
+refined = temporal_attention_refine(frames, pipe, window=6, overlap=1)
+```
+
+Ölçmə: 4 px sürüşmədə kadr fərqi MSE **63.4 → 2.0**; 8 kadrlıq süni grain
+ardıcıllığında titrəmə **9.03 → 5.47** (`weight=0.6`).
+
+## 13. Laplacian pyramid (multiband) blending
+
+Adi alpha/feather maska ya kəskin tikiş, ya da "halo" verir, çünki bütün tezliklər
+eyni enli keçiddən keçir. `blending.py` maskanı Gaussian, təsvirləri Laplacian
+piramidasına ayırır və hər səviyyəni öz maskası ilə qarışdırır: aşağı tezliklər
+geniş, yüksək tezliklər kəskin keçir.
+
+```python
+from scripts.flame_identity import PyramidBlender, multiband_blend
+
+fixed = multiband_blend(swapped_rgb, target_rgb, mask, levels=6)
+# və ya son kompozitor kimi:
+fixed = PyramidBlender(levels=6)(swapped_rgb, reference=target_rgb,
+                                 mask_points=points)
+```
+
+`levels=None` ölçüdən avtomatik seçilir (`min_size=8`). Laplacian piramidası
+itkisiz bərpa olunur (ölçmədə maksimal xəta **0**), maska xarici isə həmişə
+fondan **bit-exact** götürülür. Çoxüzlü kadrda bütün üzlərin maskaları birləşdirilib
+**bir dəfə** tətbiq olunmalıdır; `swap_face(..., seam_blender=PyramidBlender())`
+bunu avtomatik edir.
+
+## 14. 468-nöqtəli alın və gaze/blink qoruması
+
+68 iBUG şablonu qaşlarda bitir; alın və gicgah üçün kontrol nöqtəsi yoxdur, ona görə
+TPS orada ekstrapolyasiya edir. `forehead.py` iki mənbə dəstəkləyir:
+
+- **MediaPipe FaceMesh** (468/478 nöqtə, `MediaPipeFaceMesh`, lazy import — model
+  endirmir, quraşdırılmayıbsa `available=False`);
+- mesh yoxdursa, qaş xəttindən yuxarı **sintetik alın qövsü** (mərkəzdə hündür,
+  gicgahlara doğru enən).
+
+Əlavə nöqtələr mövcud retargetinqin **affine** komponenti ilə hərəkət etdirilir,
+yerdəyişmə `max_displacement × face_span` ilə kəsilir; 68-lik plan dəyişmir:
+
+```python
+from scripts.flame_identity import plan_retarget_with_forehead, warp_with_forehead
+
+plan = plan_retarget_with_forehead(points68, source_shape, mesh=mesh_points)
+frame = warp_with_forehead(frame, plan)
+print(plan.landmarks.shape, plan.retargeted.shape)   # (77, 2)
+```
+
+`gaze.py` göz açıqlığını (hündürlük/en) və iris ofsetini ölçür. Qırpma zamanı və ya
+baxış `drift_threshold`-dan çox sürüşəndə həmin göz orijinal hədəf kadrından geri
+qaytarılır; açıq və düz baxan gözə toxunulmur:
+
+```python
+from scripts.flame_identity import GazeLock
+
+lock = GazeLock(blink_threshold=0.6, drift_threshold=0.25)
+fixed = lock(swapped_rgb, reference=target_rgb, mask_points=points,
+             iris=iris_points, reference_iris=target_iris)
+```
+
+`iris` olmadan yalnız blink yoxlanılır. Göz maskası göz qapaqlarını da əhatə edən
+yumşaq ellipsdir; ondan kənar piksel **bit-exact** qalır.
+
+Tam render zənciri (`swap_face` ilə, köhnə çağırışlar dəyişmir):
+
+```python
+result = swap_face(
+    source, target, model="inswapper_128.onnx",
+    refiner=[CameraMatcher(), SphericalHarmonicsRelighter(), GazeLock()],
+    seam_blender=PyramidBlender(),
+    face_parser=parser,          # ən sonda: saç/eynək qorunur
+)
+```
+
 ## Testlər və ölçmələr
 
 ```bash
-python -m pytest tests -q      # 47 test, ~1.7 s
+python -m pytest tests -q      # 100 test, ~3 s
 ```
 
 Testlər insightface/torch/model olmadan işləyir: üzlər kanonik şablondan sintez olunur,
@@ -278,14 +555,22 @@ prioriteti seçilə bilər. `TemporalSmoother` kadr başına ~0.09 ms-dir.
    Yanlış 106→68 xəritəsi çənə ölçmələrini səssizcə korlayardı, ona görə modul
    xəta verir və `CallableProvider` ilə başqa detector təklif edir.
 3. **FLAME landmark uyğunluğu** `landmark_embedding` olmadıqda təqribidir.
-4. `harmonize_colors` klassik üsuldur (LAB statistikası): ekspoziya/balans fərqini
-   düzəldir, amma işıq **istiqamətini** dəyişmir (məsələn, soldan işıqlanmış üzü
-   sağdan işıqlandırmır). Onun üçün neyral refiner lazımdır — `Refiner` interfeysi
-   hazırdır, model isə bu modula daxil deyil.
-5. Növbəti məntiqi addım: həndəsə + harmonizasiya üzərinə **aşağı denoise-lu
-   diffusion refiner** (FaceID adapter + temporal attention) qoymaq — təklif #4.
-   Həndəsə və rəng artıq hazır olduğu üçün refiner yalnız tekstura/işıqla məşğul olur.
-6. Video üçün `TemporalSmoother` var, amma optical-flow əsaslı maska daşınması hələ yoxdur.
+4. `harmonize_colors` klassik üsuldur (LAB statistikası); işıq istiqaməti üçün
+   `relight.py` (spherical harmonics) var, amma **diffuz** modeldir: sərt kölgələr,
+   spekulyar parıltı və işıq mənbəyinin rəngi tam modelləşdirilmir. Neyral IC-Light
+   adapteri (`ICLightRelighter`) hazırdır, model ağırlıqları repoda deyil.
+5. `DiffusionRefiner` və `FaceCropRefiner` interfeysi hazırdır, amma model ağırlıqları
+   bu repoya daxil deyil. FaceID/IP-Adapter adapterini `pipeline_kwargs` ilə ötürün;
+   temporal attention üçün refiner-i `AsyncPipeline` daxilində kadr ardıcıllığı ilə
+   işlətmək lazımdır.
+6. `EmbeddingTracker` + `AsyncPipeline` + `CrossFrameRefiner` video üçün var. Optical
+   flow səhnə hərəkətini izləyir, amma əl/obyekt kimi **oksan** tərəfindən üzün
+   qismən örtülməsi hələ flow ilə aşkarlanmır — bunun üçün `OnnxFaceParser` və ya
+   ayrıca oklüziya seqmentatoru lazımdır.
+7. `OnnxFaceParser` yalnız 19 sinifli CelebAMask-HQ label setini gözləyir. Başqa
+   parser işlədirsinizsə, `num_labels` və label sabitlərini uyğunlaşdırın.
+8. Multi-image fusion keyfiyyəti mənbə görünüşlərinin həqiqətən eyni şəxs olmasından
+   asılıdır; robust rejim bir səhvi zəiflədir, amma tam kompensasiya etmir.
 
 > Eyni şəxsin razılığı olmadan real üzlərdən istifadə etməyin. Repo-nun orijinal
 > müəllifi layihəni məhz bu risklərə görə arxivləyib.

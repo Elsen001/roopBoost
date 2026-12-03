@@ -6,6 +6,8 @@ LastEditors: SpenserCai
 LastEditTime: 2023-08-21 17:05:30
 Description: file content
 '''
+import os
+
 from fastapi import FastAPI, Body
 
 from modules.api.models import *
@@ -41,15 +43,72 @@ def roop_api(_: gr.Blocks, app: FastAPI):
         face_restorer: str = Body("None",title="face restorer"),
         restorer_visibility: float = Body(1,title="face restorer"),
         model: str = Body("inswapper_128.onnx",title="model"),
+        source_images: list[str] = Body([],title="additional source views (2-4)"),
+        face_parser_model: str = Body("",title="face_parser.onnx path"),
+        include_lips: bool = Body(True,title="swap lips"),
+        include_neck: bool = Body(False,title="swap neck"),
+        camera_match: bool = Body(False,title="clone target camera blur/grain"),
+        relight: bool = Body(False,title="match scene light (spherical harmonics)"),
+        gaze_lock: bool = Body(False,title="protect blinking / drifting eyes"),
+        blend_seams: bool = Body(False,title="Laplacian pyramid seam blending"),
     ):
         s_image = api.decode_base64_to_image(source_image)
         t_image = api.decode_base64_to_image(target_image)
+        extra_sources = [api.decode_base64_to_image(item) for item in source_images]
         f_index = set(face_index)
         up_options = UpscaleOptions(scale=scale, upscale_visibility=upscale_visibility,face_restorer=get_face_restorer(face_restorer),restorer_visibility=restorer_visibility)
         use_model = get_full_model(model)
         if use_model is None:
             Exception("Model not found")
-        result = swap_face(s_image, t_image, use_model, f_index, up_options)
+
+        parser = None
+        if face_parser_model:
+            from scripts.flame_identity.parsing import OnnxFaceParser
+
+            parser_path = face_parser_model
+            if not os.path.isabs(parser_path):
+                parser_path = os.path.join(
+                    os.path.abspath(os.path.dirname(__file__)),
+                    "..",
+                    "models",
+                    "roop",
+                    parser_path,
+                )
+            parser = OnnxFaceParser(parser_path)
+
+        refiners = []
+        if camera_match:
+            from scripts.flame_identity.camera import CameraMatcher
+
+            refiners.append(CameraMatcher())
+        if relight:
+            from scripts.flame_identity.relight import SphericalHarmonicsRelighter
+
+            refiners.append(SphericalHarmonicsRelighter())
+        if gaze_lock:
+            from scripts.flame_identity.gaze import GazeLock
+
+            refiners.append(GazeLock())
+
+        seam_blender = None
+        if blend_seams:
+            from scripts.flame_identity.blending import PyramidBlender
+
+            seam_blender = PyramidBlender()
+
+        result = swap_face(
+            s_image,
+            t_image,
+            use_model,
+            f_index,
+            up_options,
+            source_images=extra_sources,
+            face_parser=parser,
+            refiner=refiners or None,
+            seam_blender=seam_blender,
+            include_lips=include_lips,
+            include_neck=include_neck,
+        )
         return {"image": api.encode_pil_to_base64(result.image())}
     
     @app.get("/roop/models")

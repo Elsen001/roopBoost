@@ -63,6 +63,46 @@ come from a photo, 68 landmarks, or FLAME shape coefficients.
 It is independent of the webui (numpy + OpenCV only) and is documented in
 [`scripts/flame_identity/README.md`](scripts/flame_identity/README.md).
 
+The same package now also contains the production-oriented pieces:
+
+- **Multi-image identity fusion** — `fuse_source_embeddings` / `fuse_source_shapes`
+  average 2-4 views (front + half-profiles) with robust outlier rejection.
+- **Occlusion protection** — `OnnxFaceParser` (face_parser / BiSeNet) and
+  `composite_with_parsing` keep hair, glasses and hands from the target frame.
+- **High-resolution refinement** — `FaceCropRefiner` + `DiffusionRefiner` run a
+  2-4 step refiner on a 512px face crop; `describe_swapper_model` reports whether
+  a 256/512 ONNX swapper is available.
+- **Embedding tracking + async video** — `EmbeddingTracker` follows a concrete
+  person by ArcFace similarity (each track owns its `TemporalSmoother`), and
+  `AsyncPipeline` overlaps processing with capture using drop-oldest backpressure.
+- **Camera cloning** — `CameraMatcher` measures the target's Laplacian sharpness,
+  motion-blur direction and sensor grain, then applies an equivalent amount to the
+  swap instead of an absolute blur.
+- **Physical relighting** — `estimate_light` / `relight` fit nine spherical-harmonic
+  coefficients on a landmark-derived normal map; `ICLightRelighter` adapts a
+  diffusion pipeline when one is available.
+- **Flow-based temporal stability** — `CrossFrameRefiner` warps the previous result
+  with DIS/Farneback/RAFT flow and blends it in, cutting texture flicker while
+  leaving head motion intact. `temporal_attention_refine` windows a 4-8 frame model.
+- **Multiband seam blending** — `PyramidBlender` / `multiband_blend` blend low
+  frequencies wide and keep high frequencies sharp, with bit-exact background.
+- **Forehead + gaze protection** — `plan_retarget_with_forehead` adds 468-mesh or
+  synthetic hairline control points; `GazeLock` restores blinking or drifting eyes.
+
+`swap_face(..., source_images=[left, right], face_parser=parser, refiner=refiner)`
+wires the first batch into the existing swap path without changing old callers.
+`refiner` also accepts a list and `seam_blender=` runs `PyramidBlender` once over
+the union of all faces:
+
+```python
+result = swap_face(
+    source, target, model,
+    refiner=[CameraMatcher(), SphericalHarmonicsRelighter(), GazeLock()],
+    seam_blender=PyramidBlender(),
+    face_parser=parser,
+)
+```
+
 ```bash
 python -m scripts.flame_identity.demo --output-dir demo_out --strength 0.8
 python -m pytest tests -q

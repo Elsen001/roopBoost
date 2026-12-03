@@ -26,6 +26,14 @@ class LandmarkProvider(Protocol):
         ...
 
 
+@runtime_checkable
+class EmbeddingProvider(Protocol):
+    """Anything that can return a face-recognition embedding for an RGB image."""
+
+    def embed(self, image_rgb: np.ndarray) -> np.ndarray:  # pragma: no cover
+        ...
+
+
 class ArrayProvider:
     """Static landmarks, useful for tests, batches and pre-annotated datasets."""
 
@@ -133,11 +141,86 @@ class InsightFaceProvider:
         return validate_landmarks(np.asarray(points)[:, :2])
 
 
+class ArrayEmbeddingProvider:
+    """Static embedding, useful for tests and pre-computed galleries."""
+
+    def __init__(self, embedding: Sequence[float]) -> None:
+        self.embedding = _unit(np.asarray(embedding, dtype=np.float64).reshape(-1))
+
+    def embed(self, image_rgb: np.ndarray) -> np.ndarray:
+        return self.embedding.copy()
+
+
+class CallableEmbeddingProvider:
+    """Wrap ``fn(image_rgb) -> embedding`` (ArcFace, CLIP, custom)."""
+
+    def __init__(self, fn: Callable[[np.ndarray], Sequence[float]]) -> None:
+        if not callable(fn):
+            raise TypeError("CallableEmbeddingProvider expects a callable")
+        self.fn = fn
+
+    def embed(self, image_rgb: np.ndarray) -> np.ndarray:
+        return _unit(np.asarray(self.fn(image_rgb), dtype=np.float64).reshape(-1))
+
+
+class InsightFaceEmbeddingProvider(InsightFaceProvider):
+    """Reuse insightface's ``FaceAnalysis`` and return ``normed_embedding``.
+
+    ``buffalo_l`` ships ArcFace recognition, so the embedding is the same
+    identity signal the swapper conditions on.  This class deliberately
+    inherits the detector lifecycle from :class:`InsightFaceProvider`.
+    """
+
+    def embed(self, image_rgb: np.ndarray) -> np.ndarray:
+        import cv2
+
+        analyser = self._ensure()
+        bgr = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR)
+        faces = analyser.get(bgr)
+        if not faces:
+            raise LandmarksUnavailable("no face detected in the image")
+
+        faces = sorted(faces, key=lambda face: float(face.bbox[0]))
+        if not -len(faces) <= self.face_index < len(faces):
+            raise LandmarksUnavailable(
+                f"face index {self.face_index} out of range ({len(faces)} faces)"
+            )
+        face = faces[self.face_index]
+
+        embedding = getattr(face, "normed_embedding", None)
+        if embedding is None:
+            embedding = getattr(face, "embedding", None)
+        if embedding is None:
+            raise LandmarksUnavailable(
+                "the loaded insightface pack exposes no face embedding; "
+                "use a recognition-enabled pack (e.g. buffalo_l)"
+            )
+        return _unit(np.asarray(embedding, dtype=np.float64))
+
+
+def _unit(vector: np.ndarray) -> np.ndarray:
+    vector = np.asarray(vector, dtype=np.float64).reshape(-1)
+    if vector.size < 2:
+        raise ValueError("an embedding needs at least two components")
+    if not np.all(np.isfinite(vector)):
+        raise ValueError("embedding contains NaN or inf")
+    norm = float(np.linalg.norm(vector))
+    if norm <= 1e-12:
+        raise ValueError("embedding is all zeros")
+    return vector / norm
+
+
 _PROVIDERS: Dict[str, type] = {
     "insightface": InsightFaceProvider,
     "array": ArrayProvider,
     "json": JsonProvider,
     "callable": CallableProvider,
+}
+
+_EMBEDDING_PROVIDERS: Dict[str, type] = {
+    "insightface": InsightFaceEmbeddingProvider,
+    "array": ArrayEmbeddingProvider,
+    "callable": CallableEmbeddingProvider,
 }
 
 
@@ -154,3 +237,18 @@ def get_provider(name: str = "insightface", **kwargs: Any) -> LandmarkProvider:
     if name == "callable":
         return CallableProvider(kwargs["fn"])
     return InsightFaceProvider(**kwargs)
+
+
+def get_embedding_provider(name: str = "insightface", **kwargs: Any) -> EmbeddingProvider:
+    """Factory for embedding providers used by multi-image identity fusion."""
+    if name not in _EMBEDDING_PROVIDERS:
+        raise ValueError(
+            "unknown embedding provider '{}'; choose from {}".format(
+                name, sorted(_EMBEDDING_PROVIDERS)
+            )
+        )
+    if name == "array":
+        return ArrayEmbeddingProvider(kwargs["embedding"])
+    if name == "callable":
+        return CallableEmbeddingProvider(kwargs["fn"])
+    return InsightFaceEmbeddingProvider(**kwargs)

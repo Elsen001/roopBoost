@@ -80,6 +80,9 @@ DEFAULT_SWAP_LABELS = frozenset(
     {SKIN, NOSE, L_EYE, R_EYE, L_BROW, R_BROW, L_EAR, R_EAR, EAR_R}
 )
 LIP_LABELS = frozenset({U_LIP, L_LIP})
+#: Inner mouth (teeth / tongue / cavity).  It belongs to the target expression,
+#: not to the source identity, so it is protected even when lips are swapped.
+INNER_MOUTH_LABELS = frozenset({MOUTH})
 NECK_LABELS = frozenset({NECK, NECK_L})
 EAR_LABELS = frozenset({L_EAR, R_EAR, EAR_R})
 
@@ -129,6 +132,7 @@ def build_swap_mask(
     include_lips: bool = True,
     include_neck: bool = False,
     include_ears: bool = True,
+    protect_mouth: bool = True,
     close: bool = True,
     dilate: float = 0.0,
 ) -> np.ndarray:
@@ -137,6 +141,10 @@ def build_swap_mask(
     ``labels`` must have shape ``(H, W)``.  ``dilate`` is a fraction of the
     image's larger side and is disabled by default: growing the mask would
     immediately eat into the glasses / hair it is supposed to protect.
+
+    ``protect_mouth`` removes the inner-mouth class from the active set even if
+    ``swap_labels`` contains it.  Teeth and the mouth cavity carry the target's
+    expression; swapping them is the main cause of the "wrong teeth" artefact.
     """
     label_map = np.asarray(labels)
     if label_map.ndim != 2:
@@ -151,6 +159,8 @@ def build_swap_mask(
             include_ears=include_ears,
         )
     )
+    if protect_mouth:
+        active = frozenset(active) - INNER_MOUTH_LABELS
     if not active:
         return np.zeros(label_map.shape, dtype=np.uint8)
 
@@ -394,6 +404,7 @@ def composite_with_parsing(
     include_lips: bool = True,
     include_neck: bool = False,
     include_ears: bool = True,
+    protect_mouth: bool = True,
     feather: float = 0.02,
     color_order: str = "rgb",
 ) -> ParsedComposite:
@@ -402,6 +413,11 @@ def composite_with_parsing(
     ``original`` must be the target frame *before* the swap.  ``parser`` and
     ``labels`` are alternatives; if both are given, ``labels`` wins.  Everything
     outside the selected labels is copied bit-exactly from ``original``.
+
+    ``protect_mouth`` keeps the inner mouth (teeth, tongue, cavity) from the
+    target frame while the outer lips still receive swapped pixels.  This is the
+    parser-side half of the mouth fix; :func:`scripts.flame_identity.mouth.lock_mouth`
+    does the same without a parser using 68 landmarks.
     """
     if color_order not in ("rgb", "bgr"):
         raise ValueError("color_order must be 'rgb' or 'bgr'")
@@ -434,7 +450,13 @@ def composite_with_parsing(
         include_lips=include_lips,
         include_neck=include_neck,
         include_ears=include_ears,
+        protect_mouth=protect_mouth,
     )
+    if protect_mouth:
+        inner_mouth = np.isin(
+            label_map, np.asarray(sorted(INNER_MOUTH_LABELS), dtype=label_map.dtype)
+        )
+        mask[inner_mouth] = 0
 
     alpha = mask.astype(np.float32) / 255.0
     if feather > 0:

@@ -1,0 +1,436 @@
+"""Tests for mouth/teeth, catchlight, frequency separation and adapters.
+
+No model download, torch, onnxruntime or insightface is required: ONNX sessions
+and LivePortrait pipelines are injected as tiny fakes.
+"""
+
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+from scripts.flame_identity import (
+    AdaFaceEmbeddingProvider,
+    EyeCatchlightTransfer,
+    FaceShape,
+    FlameFit,
+    FlameModel,
+    FrequencySeparationRefiner,
+    HyperSwap256,
+    LivePortraitAdapter,
+    LivePortraitRefiner,
+    MouthLock,
+    OnnxEmbeddingProvider,
+    SDXLTurboRefiner,
+    build_swap_mask,
+    catchlight_mask,
+    composite_with_parsing,
+    estimate_head_pose,
+    expression_distance,
+    expression_signature,
+    find_catchlights,
+    frequency_separation,
+    identity_distance,
+    inner_mouth_mask,
+    lock_mouth,
+    mouth_geometry,
+    mouth_mask,
+    mouth_openness,
+    mouth_seam_mask,
+    mouth_state,
+    plan_retarget_from_flame,
+    plan_retarget_to_landmarks,
+    shape_from_points,
+    teeth_mask_from_image,
+    transfer_catchlight,
+    transfer_lip_color,
+)
+from scripts.flame_identity.align import five_points_from_68
+from scripts.flame_identity.landmarks import (
+    TEMPLATE_68,
+    apply_similarity,
+    similarity_fit,
+)
+from scripts.flame_identity.parsing import (
+    BACKGROUND,
+    L_LIP,
+    MOUTH,
+    SKIN,
+    U_LIP,
+)
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def make_face(center=(160.0, 150.0), scale=90.0, x_stretch=1.0) -> np.ndarray:
+    pts = TEMPLATE_68.copy()
+    pts[:, 0] *= x_stretch
+    return pts * scale + np.asarray(center, dtype=np.float64)
+
+
+def open_mouth(center=(160.0, 150.0), scale=90.0, amount=10.0) -> np.ndarray:
+    pts = make_face(center=center, scale=scale)
+    pts[61:64, 1] -= amount
+    pts[65:68, 1] += amount
+    return pts
+
+
+def feed_face(size=320, color=(180, 140, 120)) -> np.ndarray:
+    image = np.zeros((size, size, 3), dtype=np.uint8)
+    image[:] = color
+    return image
+
+
+# --------------------------------------------------------------------------- #
+# mouth geometry / masks
+# --------------------------------------------------------------------------- #
+def test_mouth_geometry_classifies_open_mouth():
+    closed = mouth_geometry(make_face())
+    opened = mouth_geometry(open_mouth(amount=12.0))
+
+    assert closed.state == "closed"
+    assert opened.state in ("parted", "open")
+    assert opened.openness > closed.openness
+    assert opened.is_open
+
+
+def test_mouth_masks_cover_lips_and_protect_inner_cavity():
+    points = open_mouth()
+    full = mouth_mask(points, (320, 320), include_inner=True)
+    lips = mouth_mask(points, (320, 320), lips_only=True)
+    inner = inner_mouth_mask(points, (320, 320))
+
+    centre = np.round(points[62:67].mean(axis=0)).astype(int)
+    assert inner[centre[1], centre[0]] > 200
+    assert full[centre[1], centre[0]] > 128
+    # Inner mouth is not part of the coloured lips.
+    assert lips[centre[1], centre[0]] == 0
+    # Background corner is untouched.
+    assert full[0, 0] == 0
+
+
+def test_lock_mouth_restores_teeth_and_keeps_background_exact():
+    points = open_mouth()
+    swapped = np.full((320, 320, 3), 25, dtype=np.uint8)
+    reference = feed_face()
+    teeth = inner_mouth_mask(points, (320, 320), feather=0.0) > 0
+    reference[teeth] = (245, 245, 240)
+
+    result = lock_mouth(
+        swapped, reference, points, preserve_teeth=True, feather=0.2
+    )
+
+    centre = np.round(points[62:67].mean(axis=0)).astype(int)
+    assert result[centre[1], centre[0]].mean() > 100
+    np.testing.assert_array_equal(result[0, 0], swapped[0, 0])
+    assert teeth_mask_from_image(reference, points)[centre[1], centre[0]] == 255
+
+
+def test_mouth_lock_refiner_accepts_bgr_and_tracks_hysteresis():
+    points = open_mouth()
+    swapped = np.full((320, 320, 3), 20, dtype=np.uint8)
+    reference = feed_face()
+    lock = MouthLock(feather=0.2, color_order="bgr", hysteresis=0.5)
+
+    first = lock(swapped, reference=reference, mask_points=points)
+    second = lock(first, reference=reference, mask_points=points)
+
+    assert first.shape == swapped.shape
+    assert lock._openness is not None
+    np.testing.assert_array_equal(second[0, 0], swapped[0, 0])
+
+
+def test_lock_mouth_protects_closed_mouth_seam():
+    points = make_face()
+    assert mouth_state(points) == "closed"
+    swapped = np.full((320, 320, 3), 20, dtype=np.uint8)
+    reference = feed_face()
+    seam = mouth_seam_mask(points, (320, 320), feather=0.0) > 0
+    assert int(seam.sum()) > 16
+    reference[seam] = (215, 170, 165)
+
+    result = lock_mouth(swapped, reference, points, feather=0.15)
+
+    assert result[seam].mean() > swapped[seam].mean()
+    np.testing.assert_array_equal(result[0, 0], swapped[0, 0])
+
+
+def test_lock_mouth_honours_openness_override():
+    points = make_face()
+    # Make the inner-lip polygon truly degenerate so the "open" branch has no
+    # cavity to restore; the seam branch is then the only one that copies.
+    points[60:68, 1] = points[60, 1]
+    swapped = np.full((320, 320, 3), 20, dtype=np.uint8)
+    reference = feed_face()
+    seam = mouth_seam_mask(points, (320, 320), feather=0.0) > 0
+    reference[seam] = (215, 170, 165)
+
+    closed = lock_mouth(
+        swapped,
+        reference,
+        points,
+        preserve_teeth=False,
+        feather=0.0,
+        openness=0.0,
+    )
+    open_ = lock_mouth(
+        swapped,
+        reference,
+        points,
+        preserve_teeth=False,
+        feather=0.0,
+        openness=1.0,
+    )
+
+    assert closed[seam].mean() > swapped[seam].mean()
+    np.testing.assert_array_equal(open_, swapped)
+
+
+def test_lip_colour_transfer_changes_lips_not_background():
+    points = make_face()
+    swapped = np.full((320, 320, 3), 40, dtype=np.uint8)
+    reference = np.full((320, 320, 3), 200, dtype=np.uint8)
+    reference[:] = (30, 30, 200)
+
+    result = transfer_lip_color(swapped, reference, points, strength=1.0)
+    lips = mouth_mask(points, (320, 320), lips_only=True) > 0
+
+    assert result[lips].mean() != swapped[lips].mean()
+    np.testing.assert_array_equal(result[0, 0], swapped[0, 0])
+
+
+def test_parser_protects_inner_mouth_label():
+    labels = np.full((64, 64), BACKGROUND, dtype=np.int32)
+    labels[16:52, 16:52] = SKIN
+    labels[38:42, 24:40] = MOUTH
+    labels[34:38, 24:40] = U_LIP
+    labels[42:46, 24:40] = L_LIP
+    mask = build_swap_mask(labels, include_lips=True)
+    assert mask[40, 30] == 0  # inner mouth protected
+    assert mask[36, 30] == 255  # upper lip swapped
+    assert mask[44, 30] == 255  # lower lip swapped
+
+    original = np.zeros((64, 64, 3), dtype=np.uint8)
+    swapped = np.full((64, 64, 3), 255, dtype=np.uint8)
+    result = composite_with_parsing(
+        swapped, original, labels=labels, feather=0.0
+    )
+    np.testing.assert_array_equal(result.image[40, 30], original[40, 30])
+    np.testing.assert_array_equal(result.image[36, 30], swapped[36, 30])
+
+
+# --------------------------------------------------------------------------- #
+# catchlight
+# --------------------------------------------------------------------------- #
+def test_catchlight_detection_and_transfer():
+    points = make_face()
+    reference = np.full((320, 320, 3), 80, dtype=np.uint8)
+    eye_centre = points[36:42].mean(axis=0)
+    spot = np.round(eye_centre + np.array([2.0, -2.0])).astype(int)
+    cv2.circle(reference, (int(spot[0]), int(spot[1])), 3, (250, 250, 250), -1)
+    swapped = np.full((320, 320, 3), 35, dtype=np.uint8)
+
+    catches = find_catchlights(reference, points)
+    assert catches
+    mask = catchlight_mask(reference, points, feather=0.0)
+    assert mask[spot[1], spot[0]] == 255
+
+    result = transfer_catchlight(
+        swapped, reference, points, strength=1.0, feather=0.2
+    )
+    assert result[spot[1], spot[0]].mean() > swapped[spot[1], spot[0]].mean()
+    np.testing.assert_array_equal(result[0, 0], swapped[0, 0])
+
+    refiner = EyeCatchlightTransfer(feather=0.2)
+    again = refiner(swapped, reference=reference, mask_points=points)
+    assert again[spot[1], spot[0]].mean() > 40
+
+
+# --------------------------------------------------------------------------- #
+# frequency separation
+# --------------------------------------------------------------------------- #
+def test_frequency_separation_adds_target_texture_only_inside_mask():
+    points = make_face()
+    swapped = np.full((320, 320, 3), 128, dtype=np.uint8)
+    rng = np.random.default_rng(2)
+    reference = np.clip(
+        128 + rng.normal(0.0, 25.0, size=swapped.shape), 0, 255
+    ).astype(np.uint8)
+    mask = mouth_mask(points, (320, 320), include_inner=True, feather=0.0)
+
+    result = frequency_separation(
+        swapped, reference, mask, sigma=2.0, strength=1.0
+    )
+    region = mask > 0
+    assert result[region].std() > swapped[region].std()
+    np.testing.assert_array_equal(result[0, 0], swapped[0, 0])
+
+    refiner = FrequencySeparationRefiner(sigma=2.0, strength=1.0)
+    again = refiner(swapped, reference=reference, mask_points=points)
+    assert again.shape == swapped.shape
+
+
+# --------------------------------------------------------------------------- #
+# SDXL-Turbo preset
+# --------------------------------------------------------------------------- #
+def test_sdxl_turbo_refiner_uses_low_denoise_preset():
+    seen = {}
+
+    def pipeline(image, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(images=[image])
+
+    refiner = SDXLTurboRefiner(pipeline)
+    out = refiner(np.zeros((32, 32, 3), dtype=np.uint8))
+
+    assert out.shape == (32, 32, 3)
+    assert seen["num_inference_steps"] == 4
+    assert seen["strength"] == pytest.approx(0.18)
+    assert seen["guidance_scale"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# AdaFace / generic ONNX embedding
+# --------------------------------------------------------------------------- #
+class FakeEmbeddingSession:
+    def __init__(self):
+        self.seen = None
+
+    def get_inputs(self):
+        return [SimpleNamespace(name="input", shape=[1, 3, 112, 112])]
+
+    def run(self, _outputs, feeds):
+        self.seen = feeds["input"]
+        return [np.ones((1, 512), dtype=np.float32)]
+
+
+def test_onnx_embedding_provider_aligns_and_normalises():
+    session = FakeEmbeddingSession()
+    kps = five_points_from_68(make_face(center=(64.0, 64.0), scale=30.0))
+    provider = OnnxEmbeddingProvider(
+        session=session,
+        detector=lambda rgb: kps,
+        input_size=(112, 112),
+    )
+    image = np.zeros((128, 128, 3), dtype=np.uint8)
+
+    embedding = provider.embed(image)
+
+    assert embedding.shape == (512,)
+    assert np.linalg.norm(embedding) == pytest.approx(1.0)
+    assert session.seen.shape == (1, 3, 112, 112)
+    assert np.isfinite(session.seen).all()
+
+
+def test_adaface_provider_shares_the_same_contract():
+    session = FakeEmbeddingSession()
+    kps = five_points_from_68(make_face(center=(64.0, 64.0), scale=30.0))
+    provider = AdaFaceEmbeddingProvider(session=session, detector=lambda rgb: kps)
+    embedding = provider.embed(np.zeros((128, 128, 3), dtype=np.uint8))
+    assert embedding.shape == (512,)
+
+
+# --------------------------------------------------------------------------- #
+# HyperSwap-256 adapter
+# --------------------------------------------------------------------------- #
+def test_hyperswap_pastes_back_only_inside_the_face():
+    image = np.zeros((128, 128, 3), dtype=np.uint8)
+    points = make_face(center=(64.0, 64.0), scale=32.0)
+    target = SimpleNamespace(kps=five_points_from_68(points))
+    embedding = np.ones(512, dtype=np.float32) / np.sqrt(512.0)
+    source = SimpleNamespace(normed_embedding=embedding)
+
+    swapper = HyperSwap256(
+        runner=lambda crop, vector, source_crop: np.full_like(crop, 220),
+        input_size=256,
+        embedding_size=512,
+    )
+    output = swapper.swap(image, source, target)
+
+    assert output.shape == image.shape
+    assert output.dtype == np.uint8
+    assert output[64, 64].mean() > 20          # face receives the crop
+    np.testing.assert_array_equal(output[0, 0], image[0, 0])  # corner is intact
+
+
+# --------------------------------------------------------------------------- #
+# LivePortrait adapter / pose
+# --------------------------------------------------------------------------- #
+def test_liveportrait_adapter_composites_inside_face_mask():
+    points = make_face(center=(64.0, 64.0), scale=32.0)
+    image = np.zeros((128, 128, 3), dtype=np.uint8)
+    driving = np.full((128, 128, 3), 190, dtype=np.uint8)
+
+    def pipeline(source_image, driving_image):
+        return SimpleNamespace(images=[driving_image])
+
+    adapter = LivePortraitAdapter(pipeline)
+    output = adapter.animate(image, driving=driving, mask_points=points)
+
+    assert output[64, 64].mean() > 100
+    np.testing.assert_array_equal(output[0, 0], image[0, 0])
+
+
+def test_liveportrait_refiner_can_use_reference_as_driving():
+    points = make_face(center=(64.0, 64.0), scale=32.0)
+    image = np.zeros((128, 128, 3), dtype=np.uint8)
+    reference = np.full((128, 128, 3), 120, dtype=np.uint8)
+
+    def pipeline(source_image, driving_image):
+        return SimpleNamespace(images=[driving_image])
+
+    refiner = LivePortraitRefiner(pipeline)
+    output = refiner(image, reference=reference, mask_points=points)
+    assert output[64, 64].mean() > 50
+    np.testing.assert_array_equal(output[0, 0], image[0, 0])
+
+
+def test_head_pose_and_expression_signature_are_finite():
+    points = make_face()
+    pose = estimate_head_pose(points)
+    expr = expression_signature(points)
+
+    assert abs(pose.roll) < 5.0
+    assert abs(pose.yaw) < 20.0
+    assert np.isfinite(expr.vector()).all()
+    assert expression_distance(expr, expr) == pytest.approx(0.0)
+
+
+# --------------------------------------------------------------------------- #
+# FLAME / full-landmark retargeting
+# --------------------------------------------------------------------------- #
+def test_plan_retarget_to_landmarks_reduces_shape_distance():
+    target = make_face()
+    source = make_face(x_stretch=1.2)
+    plan = plan_retarget_to_landmarks(target, source, strength=0.8)
+
+    assert plan.retargeted.shape == (68, 2)
+    assert plan.report.distance_after < plan.report.distance_before
+    assert np.isfinite(plan.displacement).all()
+
+
+def test_plan_retarget_from_flame_uses_mesh_landmarks(tmp_path):
+    rng = np.random.default_rng(3)
+    n_extra = 8
+    verts = np.zeros((68 + n_extra, 3), dtype=np.float64)
+    verts[:68, :2] = TEMPLATE_68
+    verts[68:] = rng.normal(0.0, 0.4, size=(n_extra, 3))
+    shapedirs = rng.normal(0.0, 0.01, size=(len(verts), 3, 2))
+    embedding = np.zeros((len(verts), 68), dtype=np.float64)
+    embedding[np.arange(68), np.arange(68)] = 1.0
+    path = tmp_path / "flame_fake.npz"
+    np.savez(
+        path,
+        v_template=verts,
+        shapedirs=shapedirs,
+        landmark_embedding=embedding,
+    )
+
+    model = FlameModel(path)
+    fit = FlameFit(shape=np.array([0.5, -0.5]))
+    plan = plan_retarget_from_flame(make_face(), model, fit, strength=0.5)
+
+    assert plan.retargeted.shape == (68, 2)
+    assert np.isfinite(plan.report.distance_after)

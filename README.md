@@ -88,6 +88,25 @@ The same package now also contains the production-oriented pieces:
   frequencies wide and keep high frequencies sharp, with bit-exact background.
 - **Forehead + gaze protection** — `plan_retarget_with_forehead` adds 468-mesh or
   synthetic hairline control points; `GazeLock` restores blinking or drifting eyes.
+- **Mouth / teeth fix** — `MouthLock` / `lock_mouth` always restore the target's
+  inner mouth and teeth while the outer lips keep the swapped identity; optional
+  LAB lip-colour transfer and open/closed hysteresis remove the classic
+  "source teeth in a closed mouth" artefact. `composite_with_parsing` protects the
+  parser's `MOUTH` class by default.
+- **AdaFace / generic ONNX recognition** — `AdaFaceEmbeddingProvider` and
+  `OnnxEmbeddingProvider` align 112px crops and plug into the same robust
+  multi-source fusion as ArcFace.
+- **Full FLAME landmark warp** — `plan_retarget_from_flame` projects all 68 FLAME
+  landmarks (with yaw/pitch/roll) instead of only the ten shape ratios.
+- **HyperSwap-256 backend** — `HyperSwap256` runs any 256px ONNX swapper with
+  ArcFace alignment and affine paste-back; `swap_face(..., swapper=...)` accepts it.
+- **LivePortrait adapter** — `LivePortraitRefiner(driving=target_frame)` transfers
+  target expression and head pose onto the swapped face after the swap.
+- **Eye catchlight + frequency separation** — `EyeCatchlightTransfer` copies the
+  target eye highlights; `FrequencySeparationRefiner` transplants target skin
+  micro-texture while keeping swapped colour and lighting.
+- **SDXL-Turbo preset** — `SDXLTurboRefiner` wraps a 4-step, `strength=0.18`
+  img2img pass for 512px face crops.
 
 `swap_face(..., source_images=[left, right], face_parser=parser, refiner=refiner)`
 wires the first batch into the existing swap path without changing old callers.

@@ -9,11 +9,13 @@ tested) without insightface installed.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
+from .align import align_face, five_points_from_68
 from .landmarks import validate_landmarks
 from .types import LandmarksUnavailable
 
@@ -198,6 +200,213 @@ class InsightFaceEmbeddingProvider(InsightFaceProvider):
         return _unit(np.asarray(embedding, dtype=np.float64))
 
 
+def find_adaface_model() -> Optional[Path]:
+    """Locate an AdaFace ONNX model without downloading anything."""
+    env = os.environ.get("ROOP_ADAFACE_MODEL")
+    if env:
+        path = Path(env).expanduser()
+        if path.is_file():
+            return path
+        raise LandmarksUnavailable(f"ROOP_ADAFACE_MODEL points to a missing file: {env}")
+
+    root = Path(__file__).resolve().parents[2]
+    for folder in (root / "models" / "roop", root / "models" / "adaface"):
+        if not folder.is_dir():
+            continue
+        for pattern in ("*adaface*.onnx", "adaface*.onnx"):
+            for candidate in sorted(folder.glob(pattern)):
+                return candidate
+    return None
+
+
+def _kps_from_result(result: Any) -> np.ndarray:
+    """Pull five alignment points out of a detector / face object."""
+    if isinstance(result, (list, tuple)):
+        if not result:
+            raise LandmarksUnavailable("detector returned no faces")
+        result = result[0]
+    if isinstance(result, np.ndarray):
+        points = result
+        if points.ndim == 2 and points.shape[0] == 5:
+            return points[:, :2].astype(np.float64)
+        if points.ndim == 2 and points.shape[0] == 68:
+            return five_points_from_68(points)
+    kps = getattr(result, "kps", None)
+    if kps is not None:
+        points = np.asarray(kps, dtype=np.float64).reshape(-1, 2)
+        if points.shape[0] >= 5:
+            return points[:5]
+    for attribute in ("landmark_3d_68", "landmark_2d_68", "landmark_2d_106"):
+        points = getattr(result, attribute, None)
+        if points is not None:
+            array = np.asarray(points, dtype=np.float64)
+            if array.ndim == 2 and array.shape[0] == 68:
+                return five_points_from_68(array)
+    raise LandmarksUnavailable(
+        "detector result has no five-point keypoints; pass a detector that "
+        "returns kps or 68 iBUG landmarks"
+    )
+
+
+class OnnxEmbeddingProvider:
+    """Model-agnostic ONNX face-recognition provider (ArcFace / AdaFace / ...).
+
+    The provider owns only *alignment + preprocessing + normalisation*.  Face
+    detection is delegated to ``detector`` (any callable returning a face with
+    ``kps`` / 68 landmarks) or to insightface when it is installed.  This keeps
+    the class usable with a pre-computed aligned crop in tests and avoids
+    hard-coding one model's mean/std (all of them are configurable).
+    """
+
+    def __init__(
+        self,
+        model_path: Optional[str | Path] = None,
+        *,
+        session: Any = None,
+        detector: Optional[Callable[[np.ndarray], Any]] = None,
+        face_index: int = 0,
+        input_size: Optional[Sequence[int]] = (112, 112),
+        mean: Sequence[float] = (127.5, 127.5, 127.5),
+        std: Sequence[float] = (128.0, 128.0, 128.0),
+        color_order: str = "bgr",
+        providers: Optional[Sequence[str]] = None,
+        output_index: int = 0,
+    ) -> None:
+        if session is None and model_path is None:
+            raise ValueError("pass model_path or an already-created session")
+        if color_order not in ("rgb", "bgr"):
+            raise ValueError("color_order must be 'rgb' or 'bgr'")
+        self.model_path = Path(model_path).expanduser() if model_path else None
+        self._session = session
+        self.detector = detector
+        self.face_index = int(face_index)
+        self.input_size = tuple(int(v) for v in input_size) if input_size else None
+        self.mean = np.asarray(mean, dtype=np.float32).reshape(1, 1, 3)
+        self.std = np.maximum(
+            np.asarray(std, dtype=np.float32).reshape(1, 1, 3), 1e-6
+        )
+        self.color_order = color_order
+        self.providers = list(providers or ["CPUExecutionProvider"])
+        self.output_index = int(output_index)
+        self._analyser: Any = None
+
+    @property
+    def available(self) -> bool:
+        return self._session is not None or (
+            self.model_path is not None and self.model_path.is_file()
+        )
+
+    def _ensure_session(self) -> Any:
+        if self._session is not None:
+            return self._session
+        if self.model_path is None or not self.model_path.is_file():
+            raise LandmarksUnavailable(f"embedding model not found: {self.model_path}")
+        try:
+            import onnxruntime
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise LandmarksUnavailable(
+                "onnxruntime is required for OnnxEmbeddingProvider; pass a session"
+            ) from exc
+        self._session = onnxruntime.InferenceSession(
+            str(self.model_path), providers=self.providers
+        )
+        return self._session
+
+    def _resolve_input_size(self) -> tuple[int, int]:
+        if self.input_size is not None:
+            return self.input_size
+        try:
+            shape = self._ensure_session().get_inputs()[0].shape
+        except Exception:  # pragma: no cover - exotic session objects
+            return (112, 112)
+        height = shape[2] if len(shape) == 4 else 112
+        width = shape[3] if len(shape) == 4 else 112
+        return (
+            int(height) if isinstance(height, (int, np.integer)) and int(height) > 0 else 112,
+            int(width) if isinstance(width, (int, np.integer)) and int(width) > 0 else 112,
+        )
+
+    def _ensure_detector(self) -> Any:
+        if self._analyser is None:
+            try:
+                import insightface
+            except ImportError as exc:  # pragma: no cover - environment dependent
+                raise LandmarksUnavailable(
+                    "insightface is not installed; pass detector=... or an "
+                    "already-aligned detector adapter"
+                ) from exc
+            self._analyser = insightface.app.FaceAnalysis(
+                name="buffalo_l", providers=self.providers
+            )
+            self._analyser.prepare(ctx_id=0, det_size=(640, 640))
+        return self._analyser
+
+    def _detect(self, image_rgb: np.ndarray) -> np.ndarray:
+        if self.detector is not None:
+            return _kps_from_result(self.detector(image_rgb))
+        import cv2
+
+        analyser = self._ensure_detector()
+        faces = analyser.get(cv2.cvtColor(image_rgb, cv2.COLOR_RGB2BGR))
+        if not faces:
+            raise LandmarksUnavailable("no face detected in the image")
+        faces = sorted(faces, key=lambda face: float(face.bbox[0]))
+        if not -len(faces) <= self.face_index < len(faces):
+            raise LandmarksUnavailable(
+                f"face index {self.face_index} out of range ({len(faces)} faces)"
+            )
+        return _kps_from_result(faces[self.face_index])
+
+    def embed(self, image_rgb: np.ndarray) -> np.ndarray:
+        """Return a unit-length identity embedding for ``image_rgb``."""
+        import cv2
+
+        session = self._ensure_session()
+        image = np.asarray(image_rgb)
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        if image.ndim != 3 or image.shape[2] < 3:
+            raise ValueError(f"expected HxWx3 image, got {image.shape}")
+        image = np.ascontiguousarray(image[:, :, :3])
+        if image.dtype != np.uint8:
+            image = np.clip(image, 0, 255).astype(np.uint8)
+
+        kps = self._detect(image)
+        height, width = self._resolve_input_size()
+        crop, _ = align_face(image, kps=kps, size=(width, height))
+        if self.color_order == "bgr":
+            crop = crop[:, :, ::-1]
+        blob = crop.astype(np.float32)
+        blob = (blob - self.mean) / self.std
+        blob = np.transpose(blob, (2, 0, 1))[None]
+        blob = np.ascontiguousarray(blob, dtype=np.float32)
+
+        try:
+            input_name = session.get_inputs()[0].name
+        except Exception:  # pragma: no cover - injected fake sessions
+            input_name = "input"
+        outputs = session.run(None, {input_name: blob})
+        vector = np.asarray(outputs[self.output_index], dtype=np.float64).reshape(-1)
+        return _unit(vector)
+
+
+class AdaFaceEmbeddingProvider(OnnxEmbeddingProvider):
+    """ONNX AdaFace provider with the official 112px / BGR preprocessing."""
+
+    def __init__(
+        self,
+        model_path: Optional[str | Path] = None,
+        **kwargs: Any,
+    ) -> None:
+        if model_path is None and kwargs.get("session") is None:
+            model_path = find_adaface_model()
+        kwargs.setdefault("input_size", (112, 112))
+        kwargs.setdefault("mean", (127.5, 127.5, 127.5))
+        kwargs.setdefault("std", (128.0, 128.0, 128.0))
+        kwargs.setdefault("color_order", "bgr")
+        super().__init__(model_path, **kwargs)
+
+
 def _unit(vector: np.ndarray) -> np.ndarray:
     vector = np.asarray(vector, dtype=np.float64).reshape(-1)
     if vector.size < 2:
@@ -219,6 +428,8 @@ _PROVIDERS: Dict[str, type] = {
 
 _EMBEDDING_PROVIDERS: Dict[str, type] = {
     "insightface": InsightFaceEmbeddingProvider,
+    "adaface": AdaFaceEmbeddingProvider,
+    "onnx": OnnxEmbeddingProvider,
     "array": ArrayEmbeddingProvider,
     "callable": CallableEmbeddingProvider,
 }
@@ -251,4 +462,8 @@ def get_embedding_provider(name: str = "insightface", **kwargs: Any) -> Embeddin
         return ArrayEmbeddingProvider(kwargs["embedding"])
     if name == "callable":
         return CallableEmbeddingProvider(kwargs["fn"])
+    if name == "adaface":
+        return AdaFaceEmbeddingProvider(**kwargs)
+    if name == "onnx":
+        return OnnxEmbeddingProvider(**kwargs)
     return InsightFaceEmbeddingProvider(**kwargs)

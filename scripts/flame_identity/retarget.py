@@ -21,11 +21,14 @@ from typing import Optional, Sequence, Tuple
 import numpy as np
 
 from .landmarks import (
+    apply_similarity,
     denormalize_landmarks,
     face_span,
     measure_modes,
     mode_jacobian,
     normalize_landmarks,
+    shape_from_points,
+    similarity_fit,
     validate_landmarks,
 )
 from .types import MODES, FaceShape, RetargetReport, identity_distance
@@ -172,6 +175,60 @@ def plan_retarget(
         max_displacement_px=float(np.max(norms) * face_span(points)),
     )
     return RetargetPlan(landmarks=points, retargeted=moved, report=report)
+
+
+def plan_retarget_to_landmarks(
+    target_landmarks: Sequence[Sequence[float]],
+    source_landmarks: Sequence[Sequence[float]],
+    *,
+    strength: float = 0.6,
+    max_displacement: float = 0.15,
+    remove_similarity: bool = True,
+) -> RetargetPlan:
+    """Warp ``target_landmarks`` toward a full source landmark set.
+
+    ``plan_retarget`` moves only ten scale-free *ratios*.  A FLAME / 3DMM or a
+    second photo provides the complete 68-point shape, so this variant aligns
+    the source landmarks to the target (similarity transform) and applies the
+    residual displacement.  The similarity component is removed by default --
+    otherwise the face would also grow / rotate / translate "for free".
+    """
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError(f"strength must be in [0, 1], got {strength}")
+    if max_displacement <= 0:
+        raise ValueError("max_displacement must be positive")
+
+    target = validate_landmarks(target_landmarks)
+    source = validate_landmarks(source_landmarks)
+
+    scale, rot, translation = similarity_fit(source, target)
+    aligned_source = apply_similarity(source, scale, rot, translation)
+    displacement = (aligned_source - target) * float(strength)
+    if remove_similarity:
+        displacement = _remove_similarity(target, displacement)
+
+    moved = target + displacement
+    moved = _clamp_total(
+        target, moved, float(max_displacement) * face_span(target)
+    )
+
+    source_shape = shape_from_points(aligned_source)
+    target_shape = shape_from_points(target)
+    retargeted_shape = shape_from_points(moved)
+    norms = np.linalg.norm(moved - target, axis=1)
+    report = RetargetReport(
+        source=source_shape,
+        target=target_shape,
+        retargeted=retargeted_shape,
+        distance_before=identity_distance(source_shape, target_shape),
+        distance_after=identity_distance(source_shape, retargeted_shape),
+        strength=float(strength),
+        modes=MODES,
+        mean_displacement_px=float(np.mean(norms)),
+        max_displacement_px=float(np.max(norms)),
+        notes="full-landmark (FLAME / second photo) retargeting",
+    )
+    return RetargetPlan(landmarks=target, retargeted=moved, report=report)
 
 
 def retarget_landmarks(

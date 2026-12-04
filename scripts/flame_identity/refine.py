@@ -256,6 +256,63 @@ class DiffusionRefiner:
         return _as_u8_rgb(np.asarray(images))
 
 
+@dataclass
+class SDXLTurboRefiner(DiffusionRefiner):
+    """Low-denoise SDXL-Turbo pass tuned for face crops.
+
+    ``strength=0.18`` and ``steps=4`` are the useful range for a 512px face
+    crop: enough to rebuild pores and micro-contrast, low enough that identity
+    and expression are not repainted.  The pipeline is injected exactly like
+    :class:`DiffusionRefiner`; :meth:`from_pretrained` is a convenience for the
+    usual ``stabilityai/sdxl-turbo`` checkpoint.
+    """
+
+    prompt: str = (
+        "high quality close-up portrait photo, natural skin texture, visible "
+        "pores, realistic lighting, sharp eyes"
+    )
+    negative_prompt: str = (
+        "blurry, plastic, smooth, cartoon, painting, deformed mouth, bad teeth"
+    )
+    steps: int = 4
+    strength: float = 0.18
+    guidance: float = 0.0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not 0.0 < self.strength <= 0.35:
+            raise ValueError(
+                "SDXLTurboRefiner strength should stay in (0, 0.35] to protect identity"
+            )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_id: str = "stabilityai/sdxl-turbo",
+        *,
+        device: str = "cuda",
+        torch_dtype: Any = "float16",
+        **kwargs: Any,
+    ) -> "SDXLTurboRefiner":
+        """Load an SDXL-Turbo img2img pipeline lazily (torch/diffusers needed)."""
+        import torch
+        from diffusers import AutoPipelineForImage2Image
+
+        dtype = (
+            getattr(torch, torch_dtype)
+            if isinstance(torch_dtype, str)
+            else torch_dtype
+        )
+        load_kwargs: dict = {"torch_dtype": dtype}
+        if dtype == torch.float16:
+            load_kwargs["variant"] = "fp16"
+        pipeline = AutoPipelineForImage2Image.from_pretrained(
+            model_id, **load_kwargs
+        )
+        pipeline.to(device)
+        return cls(pipeline, **kwargs)
+
+
 # --------------------------------------------------------------------------- #
 # ONNX swapper resolution introspection
 # --------------------------------------------------------------------------- #

@@ -278,6 +278,10 @@ def swap_face(
     seam_blender: Any = None,
     include_lips: bool = True,
     include_neck: bool = False,
+    swapper: Any = None,
+    preserve_mouth: bool = True,
+    mouth_strength: float = 1.0,
+    lip_color: float = 0.0,
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
 
@@ -291,11 +295,18 @@ def swap_face(
     is an optional whole-frame compositor (``PyramidBlender`` or
     ``multiband_blend``-compatible callable) applied once to the union of all
     faces, after the refiners and before the parser.
+
+    ``swapper`` replaces the insightface model with any object exposing
+    ``swap(image_bgr, source_face, target_face)`` -- e.g.
+    :class:`scripts.flame_identity.hyperswap.HyperSwap256`.  ``preserve_mouth``
+    (default on) restores the target's inner mouth / teeth onto the swap and
+    ``lip_color`` optionally matches the target lip tone; both are model-free
+    and work even when no face parser is installed.
     """
     result_image = target_img
     converted = convert_to_sd(target_img)
     scale, fn = converted[0], converted[1]
-    if model is not None and not scale:
+    if (model is not None or swapper is not None) and not scale:
         # ``source_img`` may itself be a list; keep the old single-image API.
         if isinstance(source_img, (list, tuple)):
             if source_images is None:
@@ -320,28 +331,38 @@ def swap_face(
 
             target_bgr = cv2.cvtColor(np.array(target_img), cv2.COLOR_RGB2BGR)
             result = target_bgr
-            model_path = os.path.join(os.path.abspath(os.path.dirname(__file__)), model)
-            face_swapper = getFaceSwapModel(model_path)
+            model_path = (
+                os.path.join(os.path.abspath(os.path.dirname(__file__)), model)
+                if model is not None
+                else None
+            )
+            face_swapper = (
+                None if swapper is not None else getFaceSwapModel(model_path)
+            )
 
-            try:
-                from scripts.flame_identity.refine import describe_swapper_model
+            if model_path is not None:
+                try:
+                    from scripts.flame_identity.refine import describe_swapper_model
 
-                model_info = describe_swapper_model(model_path)
-                if model_info.get("is_low_resolution") and refiner is None:
-                    logger.info(
-                        "Swapper input is %s px; a 256/512 model or a "
-                        "FaceCropRefiner will add pore-level detail.",
-                        model_info.get("input_size"),
-                    )
-            except Exception:
-                pass
+                    model_info = describe_swapper_model(model_path)
+                    if model_info.get("is_low_resolution") and refiner is None:
+                        logger.info(
+                            "Swapper input is %s px; a 256/512 model or a "
+                            "FaceCropRefiner will add pore-level detail.",
+                            model_info.get("input_size"),
+                        )
+                except Exception:
+                    pass
 
             target_faces = []
             for face_num in faces_index:
                 target_face = get_face_single(target_bgr, face_index=face_num)
                 if target_face is not None:
                     target_faces.append(target_face)
-                    result = face_swapper.get(result, target_face, source_face)
+                    if swapper is not None:
+                        result = swapper.swap(result, source_face, target_face)
+                    else:
+                        result = face_swapper.get(result, target_face, source_face)
                 else:
                     logger.info(f"No target face found for {face_num}")
 
@@ -366,8 +387,27 @@ def swap_face(
                     face_parser,
                     include_lips=include_lips,
                     include_neck=include_neck,
+                    protect_mouth=True,
                 )
                 result = cv2.cvtColor(parsed.image, cv2.COLOR_RGB2BGR)
+
+            if preserve_mouth and target_faces:
+                # Run last: seam blending and the parser pass may both touch the
+                # mouth, and the target's inner mouth must win in every case.
+                from scripts.flame_identity.mouth import lock_mouth
+
+                for face in target_faces:
+                    points = _face_points(face)
+                    if points.shape[0] != 68:
+                        continue
+                    result = lock_mouth(
+                        result,
+                        target_bgr,
+                        points,
+                        strength=mouth_strength,
+                        lip_color=lip_color,
+                        color_order="bgr",
+                    )
 
             result_image = Image.fromarray(cv2.cvtColor(result, cv2.COLOR_BGR2RGB))
             if upscale_options is not None:

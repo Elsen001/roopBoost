@@ -574,3 +574,139 @@ prioriteti seçilə bilər. `TemporalSmoother` kadr başına ~0.09 ms-dir.
 
 > Eyni şəxsin razılığı olmadan real üzlərdən istifadə etməyin. Repo-nun orijinal
 > müəllifi layihəni məhz bu risklərə görə arxivləyib.
+
+## 15. Ağız və dodaq problemi (əlavə)
+
+Swap-un ən görünən qüsuru ağızdır: mənbə şəxsin dişləri hədəfin bağlı ağzına
+"sızır", açıq ağızda diş hərəkəti itir, dodaq rəngi mənbə fotosunda qalır.
+`mouth.py` bunu üç qatla düzəldir:
+
+- **Daxili ağız kilidi** — diş, damaq və ağız boşluğu həmişə hədəf kadrından
+  götürülür; swap yalnız xarici dodaqlara tətbiq olunur. Parser varsa `MOUTH`
+  sinfi, yoxsa 68 nöqtədən qurulan daxili dodaq poliqonu + parlaqlıq/aşağı
+  doyum əsaslı diş detektoru istifadə olunur.
+- **Dodaq rəngi transferi** — yalnız LAB-ın aşağı tezlikli statistikası
+  köçürülür, dodaq teksturası qalır.
+- **Histerezis** — `MouthLock` açıq/bağlı qərarını kadr-kadr yumşaldır.
+
+Bağlı ağızda daxili dodaq poliqonu demək olar ki, sahəsizdir; bu halda
+`lock_mouth` `mouth_seam_mask` ilə yalnız dodaq tikişi boyunca ensiz zolaq
+qoruyur. Beləliklə mənbənin açıq ağzı hədəfin bağlı dodaqlarına diş "sızmır",
+swap olunmuş dodaq teksturası isə qalır.
+
+```python
+from scripts.flame_identity import MouthLock, lock_mouth
+
+fixed = lock_mouth(
+    swapped_rgb, target_rgb, points68,
+    preserve_teeth=True,   # daxili ağız hədəfdən
+    lip_color=0.4,         # dodaq tonu hədəfə uyğunlaşsın
+)
+
+# Refiner kimi (swap_face-in refiner=[...] siyahısında):
+fixed = MouthLock(lip_color=0.4)(swapped_rgb, reference=target_rgb,
+                                 mask_points=points68)
+```
+
+`swap_face(..., preserve_mouth=True, lip_color=0.4)` bunu avtomatik tətbiq edir;
+`composite_with_parsing(..., protect_mouth=True)` isə parser yolunda `MOUTH`
+sinfini swap maskasından çıxarır. Hər iki yol bir-birini tamamlayır.
+
+## 16. Multi-source AdaFace / ArcFace
+
+`AdaFaceEmbeddingProvider` və ümumi `OnnxEmbeddingProvider` 112px ArcFace
+hizalaması, konfiqurasiya olunan mean/std və L2 normalizasiyası ilə istənilən
+ONNX recognition modelini qoşur. `fuse_source_embeddings` artıq bu provider-lə
+də işləyir:
+
+```python
+from scripts.flame_identity import (
+    AdaFaceEmbeddingProvider, fuse_source_embeddings,
+)
+
+provider = AdaFaceEmbeddingProvider("models/roop/adaface_ir101.onnx")
+fused = fuse_source_embeddings(
+    [front, left, right], provider=provider, robust=True,
+)
+```
+
+`ROOP_ADAFACE_MODEL` və ya `models/roop/*adaface*.onnx` avtomatik tapılır.
+ArcFace üçün `OnnxEmbeddingProvider(...)` və ya mövcud
+`InsightFaceEmbeddingProvider` istifadə olunur; fusion riyaziyyatı eynidir.
+
+## 17. FLAME-in tam 68-nöqtə warp-ı
+
+`plan_retarget` yalnız 10 nisbəti həll edir. `flame_warp.py` isə FLAME mesh-inin
+bütün 68 landmarkını proyeksiya edib hədəfə similarity ilə hizalayır və qalan
+fərqi TPS yerdəyişməsi kimi tətbiq edir:
+
+```python
+from scripts.flame_identity import (
+    FlameFit, FlameModel, plan_retarget_from_flame,
+)
+
+model = FlameModel("models/flame/flame2020.npz")
+fit = FlameFit.from_file("fit.npz")
+plan = plan_retarget_from_flame(points68, model, fit, strength=0.6)
+```
+
+`strength`, `max_displacement` və baş bucağı (`yaw/pitch/roll`) parametrləri var;
+nəticə `RetargetPlan` olduğu üçün `warp_image` və `TemporalSmoother` ilə birbaşa
+işləyir.
+
+## 18. HyperSwap-256 və LivePortrait
+
+`hyperswap.py` 256px ONNX swapper-i üçün model-agnostik backend verir: 5 nöqtəli
+hizalama, embedding/mənbə şəkli, tərs affin paste-back və yumşaq üz maskası.
+Model adları versiyaya görə dəyişdiyi üçün `input_names`, `input_layout`,
+`mean/std` və `runner=` ilə tam konfiqurasiya olunur.
+
+```python
+from scripts.flame_identity import HyperSwap256, load_hyperswap_model
+
+swapper = load_hyperswap_model("models/roop/hyperswap_256.onnx")
+result = swap_face(
+    source, target, model=None, swapper=swapper,
+)
+```
+
+`liveportrait.py` istənilən LivePortrait pipeline-ını `Refiner` kimi sarır.
+Video swap üçün tövsiyə olunan sıra:
+
+```
+target frame
+  → FLAME / plan_retarget (geometriya)
+  → HyperSwap-256 (identiklik)
+  → LivePortraitRefiner(driving=target frame) (mimika + baş bucağı)
+  → CameraMatcher + SH relight + Catchlight
+  → CrossFrameRefiner (optical flow)
+  → MouthLock (diş/dodaq)
+```
+
+`estimate_head_pose` və `expression_signature` model-siz ölçmələrdir; profil
+kadrlarını atmaq, keyfiyyət qapısı qurmaq və loq üçün istifadə olunur.
+
+## 19. Catchlight, frequency separation, SDXL-Turbo
+
+- `transfer_catchlight` / `EyeCatchlightTransfer` hədəf gözünün işıq nöqtəsini
+  swap gözünə köçürür; göz bölgəsindən kənar piksel dəyişmir.
+- `frequency_separation` / `FrequencySeparationRefiner` swap-ın aşağı
+  tezliyini saxlayıb yüksək tezliyi hədəf dərisindən götürür — 128px modelin
+  "plastik" görünüşünü ucuz yolla düzəldir.
+- `SDXLTurboRefiner` 4 addım / `strength=0.18` presetidir; `FaceCropRefiner`
+  içində 512px üz crop-unda işlədilir. `from_pretrained()` yalnız diffusers və
+  torch quraşdırılanda model yükləyir; repoda ağırlıq yoxdur.
+
+```python
+from scripts.flame_identity import (
+    EyeCatchlightTransfer, FrequencySeparationRefiner,
+    SDXLTurboRefiner, FaceCropRefiner,
+)
+
+refiner = [
+    EyeCatchlightTransfer(),
+    FrequencySeparationRefiner(sigma=3.0, strength=0.5),
+    FaceCropRefiner(SDXLTurboRefiner(pipe), crop_size=512),
+]
+```
+

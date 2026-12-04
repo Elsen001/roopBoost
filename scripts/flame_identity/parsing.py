@@ -89,6 +89,31 @@ EAR_LABELS = frozenset({L_EAR, R_EAR, EAR_R})
 #: Things that may occlude the face.  These must stay from the original frame.
 OCCLUDER_LABELS = frozenset({EYE_GLASSES, HAIR, HAT, CLOTH})
 
+#: FaceFusion / yakhyo ``bisenet_resnet_34.onnx`` -> CelebAMask-HQ canonical.
+#: The model's class order differs (nose=10, mouth=11, ...); remapping it here
+#: keeps every downstream mask / occlusion rule on the canonical IDs above.
+FACEFUSION_BISENET_LABEL_MAP = (
+    0,   # background
+    1,   # skin
+    6,   # l_brow -> L_BROW
+    7,   # r_brow -> R_BROW
+    4,   # l_eye -> L_EYE
+    5,   # r_eye -> R_EYE
+    3,   # eye_g -> EYE_GLASSES
+    8,   # l_ear -> L_EAR
+    9,   # r_ear -> R_EAR
+    15,  # ear_r -> EAR_R
+    2,   # nose -> NOSE
+    10,  # mouth -> MOUTH
+    11,  # u_lip -> U_LIP
+    12,  # l_lip -> L_LIP
+    16,  # neck -> NECK
+    17,  # neck_l -> NECK_L
+    18,  # cloth -> CLOTH
+    13,  # hair -> HAIR
+    14,  # hat -> HAT
+)
+
 
 class FaceParsingError(RuntimeError):
     """Base error for parsing / occlusion compositing."""
@@ -237,6 +262,7 @@ class OnnxFaceParser:
         std: Sequence[float] = (0.229, 0.224, 0.225),
         color_order: str = "rgb",
         num_labels: int = 19,
+        label_map: Optional[Sequence[int]] = None,
         providers: Optional[Sequence[str]] = None,
     ) -> None:
         if session is None and model_path is None:
@@ -251,6 +277,18 @@ class OnnxFaceParser:
         self.std = np.asarray(std, dtype=np.float32).reshape(1, 1, 3)
         self.color_order = color_order
         self.num_labels = int(num_labels)
+        if label_map is not None:
+            mapped = np.asarray(label_map, dtype=np.int32).reshape(-1)
+            if mapped.size != self.num_labels:
+                raise ValueError(
+                    f"label_map must have {self.num_labels} entries, got "
+                    f"{mapped.size}"
+                )
+            if mapped.min() < 0:
+                raise ValueError("label_map entries must be non-negative")
+            self.label_map: Optional[np.ndarray] = mapped
+        else:
+            self.label_map = None
         self.providers = list(providers or ["CPUExecutionProvider"])
 
     @property
@@ -353,6 +391,8 @@ class OnnxFaceParser:
             input_name = "input"
         outputs = session.run(None, {input_name: blob})
         labels = self._labels_from_output(outputs[0], self.num_labels)
+        if self.label_map is not None:
+            labels = self.label_map[np.asarray(labels, dtype=np.int32)]
         height, width = image.shape[:2]
         if labels.shape != (height, width):
             labels = cv2.resize(

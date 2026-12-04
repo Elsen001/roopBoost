@@ -57,8 +57,9 @@ If you did and your console doesn't show any errors, it means roop detected that
 `scripts/flame_identity/` adds a geometry stage *in front of* the swap: it measures
 ten scale-free face proportions (jaw / cheekbone / chin / face-length ratios) from the
 source identity and deforms the target's own landmarks toward them with a thin-plate
-spline, so inswapper receives a face whose bone structure already matches. Identity can
-come from a photo, 68 landmarks, or FLAME shape coefficients.
+spline, so the selected swapper receives a face whose bone structure already
+matches. Identity can come from a photo, 68 landmarks, or FLAME shape
+coefficients.
 
 It is independent of the webui (numpy + OpenCV only) and is documented in
 [`scripts/flame_identity/README.md`](scripts/flame_identity/README.md).
@@ -126,3 +127,36 @@ result = swap_face(
 python -m scripts.flame_identity.demo --output-dir demo_out --strength 0.8
 python -m pytest tests -q
 ```
+
+## Private Modal demo
+
+The optional `modal_app.py` serves a small Gradio interface for images and
+videos up to 15 seconds (including source audio). Its Modal URL prompts for a
+username and password. Create a Modal Secret with your own strong credentials,
+then deploy:
+
+```bash
+modal secret create roopboost-ui-auth ROOP_USERNAME=your-username ROOP_PASSWORD=your-strong-password
+# optional: download every model into the persistent volume first
+modal run modal_app.py::prefetch_assets
+modal deploy modal_app.py
+```
+
+The app uses HyperSwap-256 (`1a`, `1b`, or `1c`) as its identity-swap model; it
+does not use `inswapper_128`. The selected HyperSwap weight (about 403 MB) and
+the FaceFusion 68-point landmark model are downloaded on first use and cached
+in a persistent Modal Volume. HyperSwap weights are marked ResearchRAIL by
+their source repository; review the model terms before use.
+
+LivePortrait, SDXL-Turbo, IC-Light and FLAME are optional stages, not face-swap
+backends, and download their model files only when selected (or ahead of time
+via `prefetch_assets`). AdaFace adds an optional multi-view source-consistency
+check, and FaceFusion's BiSeNet parser adds hair / glasses / hat occlusion
+protection; its yakhyo label order is remapped to the repository's
+CelebAMask-HQ constants. Uploaded images are processed in memory and are not
+intentionally persisted by the app. The UI also exposes the repository's
+ArcFace multi-view source fusion, camera matching, spherical-harmonics
+relighting, Laplacian-pyramid blending, and optical-flow video stabilization.
+HyperSwap's 68-point landmark provider also enables mouth preservation and
+landmark-based refiners with the Modal `buffalo_l` detector, which otherwise
+reports 106 points.

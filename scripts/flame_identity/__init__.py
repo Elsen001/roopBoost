@@ -62,6 +62,7 @@ from .extractors import (
     CallableEmbeddingProvider,
     CallableProvider,
     EmbeddingProvider,
+    FaceFusion68LandmarkProvider,
     InsightFaceEmbeddingProvider,
     InsightFaceProvider,
     JsonProvider,
@@ -74,6 +75,7 @@ from .extractors import (
 from .flame import (
     FlameFit,
     FlameModel,
+    convert_flame_pickle,
     find_flame_model,
     load_flame_identity,
     shape_from_flame,
@@ -129,6 +131,7 @@ from .hyperswap import (
     find_hyperswap_model,
     load_hyperswap_model,
 )
+from .iclight import ICLightPipeline
 from .identity_fusion import (
     EmbeddingFusion,
     IdentityGallery,
@@ -181,6 +184,7 @@ from .mouth import (
 )
 from .parsing import (
     DEFAULT_SWAP_LABELS,
+    FACEFUSION_BISENET_LABEL_MAP,
     INNER_MOUTH_LABELS as PARSER_INNER_MOUTH_LABELS,
     LABEL_NAMES,
     OCCLUDER_LABELS,
@@ -264,6 +268,7 @@ from .types import (
 
 __all__ = [
     "DEFAULT_SWAP_LABELS",
+    "FACEFUSION_BISENET_LABEL_MAP",
     "FOREHEAD_MESH_INDICES",
     "LABEL_NAMES",
     "MODES",
@@ -300,6 +305,7 @@ __all__ = [
     "FlowEstimator",
     "ForeheadPlan",
     "GazeLock",
+    "ICLightPipeline",
     "ICLightRelighter",
     "IdentityGallery",
     "InsightFaceEmbeddingProvider",
@@ -335,6 +341,7 @@ __all__ = [
     "collapse_laplacian",
     "composite_swapped_face",
     "composite_with_parsing",
+    "convert_flame_pickle",
     "cosine_similarity",
     "default_levels",
     "derive_forehead_points",
@@ -415,6 +422,7 @@ __all__ = [
     "ExpressionSignature",
     "EyeCatchlightTransfer",
     "FrequencySeparationRefiner",
+    "FaceFusion68LandmarkProvider",
     "HeadPose",
     "HyperSwap256",
     "INNER_LIPS",

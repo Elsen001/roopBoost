@@ -13,6 +13,7 @@ import pytest
 from scripts.flame_identity import (
     AdaFaceEmbeddingProvider,
     EyeCatchlightTransfer,
+    FaceFusion68LandmarkProvider,
     FaceShape,
     FlameFit,
     FlameModel,
@@ -81,6 +82,32 @@ def feed_face(size=320, color=(180, 140, 120)) -> np.ndarray:
     image = np.zeros((size, size, 3), dtype=np.uint8)
     image[:] = color
     return image
+
+
+def test_facefusion_landmark_provider_aligns_and_unwarps_five_points():
+    points5 = np.array(
+        [[30, 40], [70, 41], [50, 60], [35, 80], [66, 79]],
+        dtype=np.float32,
+    )
+
+    expected = make_face(center=(50.0, 60.0), scale=20.0)
+    matrix, _ = cv2.estimateAffinePartial2D(
+        points5,
+        FaceFusion68LandmarkProvider._FFHQ_TEMPLATE,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=100,
+    )
+
+    class FakeSession:
+        def run(self, _outputs, inputs):
+            aligned = cv2.transform(expected[None], matrix)
+            return [aligned]
+
+    provider = FaceFusion68LandmarkProvider(session=FakeSession())
+    points68 = provider.predict(points5)
+
+    assert points68.shape == (68, 2)
+    np.testing.assert_allclose(points68, expected, atol=1e-3)
 
 
 # --------------------------------------------------------------------------- #

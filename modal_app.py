@@ -1,0 +1,996 @@
+import os
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import modal
+
+
+MAX_VIDEO_SECONDS = 15
+MODEL_ROOT = "/root/roopboost/models"
+HYPERSWAP_REPO = "facefusion/models-3.3.0"
+HYPERSWAP_REVISION = "6271ab1c4619ceb2e534d65e0ec973f22a9aec38"
+HYPERSWAP_MODELS = (
+    "hyperswap_1a_256",
+    "hyperswap_1b_256",
+    "hyperswap_1c_256",
+)
+LANDMARK_REPO = "facefusion/models-3.0.0"
+LANDMARK_REVISION = "728b9659bd9691bf32cbf7f61af478d94b7ba81e"
+LIVEPORTRAIT_REPO = "KlingTeam/LivePortrait"
+LIVEPORTRAIT_REVISION = "82a4fa6735ca58432b6ce39301b4b9ee066dea47"
+SDXL_REPO = "stabilityai/sdxl-turbo"
+SDXL_REVISION = "71153311d3dbb46851df1931d3ca6e939de83304"
+ADAFACE_REPO = "globalnebula/adaface-ir50-ms1mv2-onnx"
+ADAFACE_REVISION = "8633420cb7cd705ea1c5b4ae2f7f9964363a8cd1"
+ADAFACE_FILE = "adaface_ir50_ms1mv2.onnx"
+BISENET_REPO = LANDMARK_REPO
+BISENET_REVISION = LANDMARK_REVISION
+BISENET_FILE = "bisenet_resnet_34.onnx"
+FLAME_REPO = "camenduru/show"
+FLAME_REVISION = "d95d9e7901b981d744390e052e05432499d3106c"
+FLAME_MODEL_FILE = "models/models_MICA/FLAME2020/generic_model.pkl"
+FLAME_LANDMARK_REPO = "lithiumice/models_hub"
+FLAME_LANDMARK_REVISION = "5145ad8c84aa8200bd2bd4f2937077501f94b06e"
+FLAME_LANDMARK_FILE = "10_FLAME2020/flame_static_embedding_68_v4.npz"
+ICLIGHT_REPO = "lllyasviel/ic-light"
+ICLIGHT_REVISION = "9cad1878695f546a7fb9eaca14e2a89131ba5ffe"
+ICLIGHT_FILE = "iclight_sd15_fc.safetensors"
+ICLIGHT_BASE_REPO = "stable-diffusion-v1-5/stable-diffusion-v1-5"
+ICLIGHT_BASE_REVISION = "451f4fe16113bff5a5d2269ed5ad43b0592e9a14"
+
+app = modal.App("roopboost-private")
+model_volume = modal.Volume.from_name(
+    "roopboost-models", create_if_missing=True
+)
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install(
+        "build-essential",
+        "curl",
+        "ffmpeg",
+        "git",
+        "libgl1",
+        "libglib2.0-0",
+    )
+    .pip_install(
+        "numpy==1.26.4",
+        "huggingface_hub<1.0",
+        "pydantic<2.11",
+        "fastapi==0.115.5",
+        "starlette==0.41.3",
+        "cython",
+        "onnx==1.16.1",
+        "onnxruntime-gpu==1.18.0",
+        "opencv-python==4.10.0.84",
+        "insightface==0.7.3",
+        "ifnude",
+        "gradio==4.44.1",
+        "torch==2.4.0",
+        "torchvision==0.19.0",
+        "diffusers==0.30.3",
+        "transformers==4.38.0",
+        "accelerate>=0.33,<1.0",
+        "safetensors",
+        "pyyaml==6.0.1",
+        "scipy==1.13.1",
+        "imageio==2.34.2",
+        "lmdb==1.4.1",
+        "tqdm==4.66.4",
+        "rich==13.7.1",
+        "ffmpeg-python==0.2.0",
+        "scikit-image==0.24.0",
+        "albumentations==1.4.10",
+        "albucore==0.0.17",
+        "matplotlib==3.9.0",
+        "tyro==0.8.5",
+        "pykalman==0.9.7",
+        "pillow>=10.2.0",
+    )
+    .run_commands(
+        "git init /opt/LivePortrait",
+        "git -C /opt/LivePortrait remote add origin https://github.com/KwaiVGI/LivePortrait.git",
+        "git -C /opt/LivePortrait fetch --depth 1 origin 9b294b3d0536135442ea73cb01e6cb3ca7029dd3",
+        "git -C /opt/LivePortrait checkout FETCH_HEAD",
+    )
+    .env(
+        {
+            "PYTHONPATH": "/root/roopboost:/opt/LivePortrait",
+            "HF_HOME": f"{MODEL_ROOT}/hf_cache",
+            "TRANSFORMERS_CACHE": f"{MODEL_ROOT}/hf_cache",
+            "INSIGHTFACE_HOME": f"{MODEL_ROOT}/insightface",
+        }
+    )
+    .add_local_dir("scripts", remote_path="/root/roopboost/scripts")
+)
+
+
+@app.function(
+    image=image,
+    gpu="L4",
+    cpu=4,
+    memory=16384,
+    timeout=1800,
+    scaledown_window=300,
+    max_containers=1,
+    volumes={MODEL_ROOT: model_volume},
+    secrets=[modal.Secret.from_name("roopboost-ui-auth")],
+)
+@modal.asgi_app()
+def web_app():
+    import sys
+
+    sys.path.insert(0, "/root/roopboost")
+
+    import gradio as gr
+    import cv2
+    import numpy as np
+    from fastapi import FastAPI
+    from PIL import Image
+    from scripts.swapper import (
+        _face_detection_array,
+        _fuse_source_faces,
+        get_face_single,
+        swap_face,
+    )
+    from scripts.flame_identity.blending import PyramidBlender
+    from scripts.flame_identity.camera import CameraMatcher
+    from scripts.flame_identity.frequency import FrequencySeparationRefiner
+    from scripts.flame_identity.extractors import (
+        AdaFaceEmbeddingProvider,
+        FaceFusion68LandmarkProvider,
+    )
+    from scripts.flame_identity.flame import (
+        FlameFit,
+        FlameModel,
+        convert_flame_pickle,
+    )
+    from scripts.flame_identity.flame_warp import retarget_image_to_flame
+    from scripts.flame_identity.hyperswap import HyperSwap256
+    from scripts.flame_identity.iclight import ICLightPipeline
+    from scripts.flame_identity.liveportrait import LivePortraitRefiner
+    from scripts.flame_identity.parsing import (
+        FACEFUSION_BISENET_LABEL_MAP,
+        OnnxFaceParser,
+    )
+    from scripts.flame_identity.refine import FaceCropRefiner, SDXLTurboRefiner
+    from scripts.flame_identity.relight import (
+        ICLightRelighter,
+        SphericalHarmonicsRelighter,
+    )
+    from scripts.flame_identity.temporal import CrossFrameRefiner
+
+    auth = (os.environ["ROOP_USERNAME"], os.environ["ROOP_PASSWORD"])
+    model_root = Path(MODEL_ROOT)
+    model_root.mkdir(parents=True, exist_ok=True)
+    model_load_lock = threading.RLock()
+    hyperswap_models = {}
+    landmark_provider = None
+    liveportrait_refiner = None
+    sdxl_refiner = None
+    adaface_provider = None
+    face_parser = None
+    flame_model = None
+    iclight_refiner = None
+
+    def extra_views(*views):
+        return [view for view in views if view is not None]
+
+    def get_hyperswap(model_name):
+        if model_name not in HYPERSWAP_MODELS:
+            raise ValueError(f"Unsupported HyperSwap model: {model_name}")
+        with model_load_lock:
+            if model_name not in hyperswap_models:
+                from huggingface_hub import hf_hub_download
+
+                model_path = hf_hub_download(
+                    repo_id=HYPERSWAP_REPO,
+                    filename=f"{model_name}.onnx",
+                    revision=HYPERSWAP_REVISION,
+                    local_dir=str(model_root / "hyperswap"),
+                )
+                model_volume.commit()
+                hyperswap_models[model_name] = HyperSwap256(
+                    model_path=model_path,
+                    providers=(
+                        "CUDAExecutionProvider",
+                        "CPUExecutionProvider",
+                    ),
+                )
+            return hyperswap_models[model_name]
+
+    def get_landmark_provider():
+        nonlocal landmark_provider
+        with model_load_lock:
+            if landmark_provider is None:
+                from huggingface_hub import hf_hub_download
+
+                model_path = hf_hub_download(
+                    repo_id=LANDMARK_REPO,
+                    filename="fan_68_5.onnx",
+                    revision=LANDMARK_REVISION,
+                    local_dir=str(model_root / "landmarks"),
+                )
+                model_volume.commit()
+                landmark_provider = FaceFusion68LandmarkProvider(
+                    model_path=model_path,
+                    providers=(
+                        "CUDAExecutionProvider",
+                        "CPUExecutionProvider",
+                    ),
+                )
+            return landmark_provider
+
+    def get_liveportrait_refiner():
+        nonlocal liveportrait_refiner
+        with model_load_lock:
+            if liveportrait_refiner is None:
+                from huggingface_hub import snapshot_download
+
+                weights_root = model_root / "liveportrait_weights"
+                snapshot_download(
+                    repo_id=LIVEPORTRAIT_REPO,
+                    revision=LIVEPORTRAIT_REVISION,
+                    local_dir=str(weights_root),
+                    allow_patterns=[
+                        "insightface/models/buffalo_l/*.onnx",
+                        "liveportrait/base_models/*.pth",
+                        "liveportrait/landmark.onnx",
+                        "liveportrait/retargeting_models/*.pth",
+                    ],
+                )
+                model_volume.commit()
+
+                sys.path.insert(0, "/opt/LivePortrait")
+                from src.config.argument_config import ArgumentConfig
+                from src.config.crop_config import CropConfig
+                from src.config.inference_config import InferenceConfig
+                from src.live_portrait_pipeline import LivePortraitPipeline
+
+                liveportrait_weights = weights_root / "liveportrait"
+                insightface_weights = weights_root / "insightface"
+                inference_config = InferenceConfig(
+                    checkpoint_F=str(
+                        liveportrait_weights
+                        / "base_models/appearance_feature_extractor.pth"
+                    ),
+                    checkpoint_M=str(
+                        liveportrait_weights / "base_models/motion_extractor.pth"
+                    ),
+                    checkpoint_G=str(
+                        liveportrait_weights / "base_models/spade_generator.pth"
+                    ),
+                    checkpoint_W=str(
+                        liveportrait_weights / "base_models/warping_module.pth"
+                    ),
+                    checkpoint_S=str(
+                        liveportrait_weights
+                        / "retargeting_models/stitching_retargeting_module.pth"
+                    ),
+                    flag_use_half_precision=True,
+                    flag_force_cpu=False,
+                    flag_do_torch_compile=False,
+                )
+                crop_config = CropConfig(
+                    insightface_root=str(insightface_weights),
+                    landmark_ckpt_path=str(
+                        liveportrait_weights / "landmark.onnx"
+                    ),
+                    flag_force_cpu=False,
+                )
+                pipeline = LivePortraitPipeline(
+                    inference_cfg=inference_config,
+                    crop_cfg=crop_config,
+                )
+                pipeline_lock = threading.Lock()
+
+                class LivePortraitPairPipeline:
+                    def __call__(self, *, source_image, driving_image):
+                        with pipeline_lock:
+                            with tempfile.TemporaryDirectory(
+                                prefix="liveportrait-"
+                            ) as work_dir:
+                                source_path = os.path.join(
+                                    work_dir, "source.png"
+                                )
+                                driving_path = os.path.join(
+                                    work_dir, "driving.png"
+                                )
+                                output_dir = os.path.join(work_dir, "output")
+                                source_image.save(source_path)
+                                driving_image.save(driving_path)
+                                args = ArgumentConfig(
+                                    source=source_path,
+                                    driving=driving_path,
+                                    output_dir=output_dir,
+                                    flag_use_half_precision=True,
+                                    flag_force_cpu=False,
+                                    flag_do_torch_compile=False,
+                                    flag_crop_driving_video=True,
+                                )
+                                output_path, _ = pipeline.execute(args)
+                                if not os.path.isfile(output_path):
+                                    raise FileNotFoundError(
+                                        "LivePortrait did not produce an output image"
+                                    )
+                                with Image.open(output_path) as result:
+                                    return result.convert("RGB").copy()
+
+                liveportrait_refiner = LivePortraitRefiner(
+                    pipeline=LivePortraitPairPipeline(),
+                    source_key="source_image",
+                    driving_key="driving_image",
+                    use_reference_as_driving=True,
+                )
+            return liveportrait_refiner
+
+    def get_sdxl_refiner():
+        nonlocal sdxl_refiner
+        with model_load_lock:
+            if sdxl_refiner is None:
+                sdxl_refiner = FaceCropRefiner(
+                    SDXLTurboRefiner.from_pretrained(
+                        model_id=SDXL_REPO,
+                        revision=SDXL_REVISION,
+                        cache_dir=str(model_root / "hf_cache"),
+                        device="cuda",
+                    ),
+                    crop_size=512,
+                )
+                model_volume.commit()
+            return sdxl_refiner
+
+    def get_adaface_provider():
+        nonlocal adaface_provider
+        with model_load_lock:
+            if adaface_provider is None:
+                from huggingface_hub import hf_hub_download
+
+                model_path = hf_hub_download(
+                    repo_id=ADAFACE_REPO,
+                    filename=ADAFACE_FILE,
+                    revision=ADAFACE_REVISION,
+                    local_dir=str(model_root / "adaface"),
+                )
+                model_volume.commit()
+                adaface_provider = AdaFaceEmbeddingProvider(
+                    model_path=model_path,
+                    providers=(
+                        "CUDAExecutionProvider",
+                        "CPUExecutionProvider",
+                    ),
+                )
+            return adaface_provider
+
+    def get_face_parser():
+        nonlocal face_parser
+        with model_load_lock:
+            if face_parser is None:
+                from huggingface_hub import hf_hub_download
+
+                model_path = hf_hub_download(
+                    repo_id=BISENET_REPO,
+                    filename=BISENET_FILE,
+                    revision=BISENET_REVISION,
+                    local_dir=str(model_root / "face_parser"),
+                )
+                model_volume.commit()
+                face_parser = OnnxFaceParser(
+                    model_path=model_path,
+                    input_size=(512, 512),
+                    color_order="rgb",
+                    num_labels=19,
+                    label_map=FACEFUSION_BISENET_LABEL_MAP,
+                    providers=(
+                        "CUDAExecutionProvider",
+                        "CPUExecutionProvider",
+                    ),
+                )
+            return face_parser
+
+    def get_flame_model():
+        nonlocal flame_model
+        with model_load_lock:
+            if flame_model is None:
+                from huggingface_hub import hf_hub_download
+
+                model_path = hf_hub_download(
+                    repo_id=FLAME_REPO,
+                    filename=FLAME_MODEL_FILE,
+                    revision=FLAME_REVISION,
+                    local_dir=str(model_root / "flame_source"),
+                )
+                landmark_path = hf_hub_download(
+                    repo_id=FLAME_LANDMARK_REPO,
+                    filename=FLAME_LANDMARK_FILE,
+                    revision=FLAME_LANDMARK_REVISION,
+                    local_dir=str(model_root / "flame_landmarks"),
+                )
+                converted = model_root / "flame" / "flame2020.npz"
+                if not converted.is_file():
+                    convert_flame_pickle(
+                        model_path,
+                        converted,
+                        landmark_embedding_path=landmark_path,
+                    )
+                model_volume.commit()
+                flame_model = FlameModel(converted)
+            return flame_model
+
+    def get_iclight_refiner():
+        nonlocal iclight_refiner
+        with model_load_lock:
+            if iclight_refiner is None:
+                from huggingface_hub import hf_hub_download
+
+                weights_path = hf_hub_download(
+                    repo_id=ICLIGHT_REPO,
+                    filename=ICLIGHT_FILE,
+                    revision=ICLIGHT_REVISION,
+                    local_dir=str(model_root / "iclight"),
+                )
+                model_volume.commit()
+                pipeline = ICLightPipeline.from_pretrained(
+                    base_model=ICLIGHT_BASE_REPO,
+                    base_revision=ICLIGHT_BASE_REVISION,
+                    iclight_weights=weights_path,
+                    cache_dir=model_root / "hf_cache",
+                    device="cuda",
+                )
+                iclight_refiner = FaceCropRefiner(
+                    ICLightRelighter(
+                        pipeline=pipeline,
+                        steps=4,
+                        strength=0.35,
+                    ),
+                    crop_size=512,
+                )
+            return iclight_refiner
+
+    def processing_options(
+        camera_match,
+        relight,
+        blend_seams,
+        frequency_separation=False,
+        liveportrait=False,
+        sdxl=False,
+        iclight=False,
+        temporal_stability=False,
+    ):
+        refiners = []
+        if liveportrait:
+            refiners.append(get_liveportrait_refiner())
+        if camera_match:
+            refiners.append(CameraMatcher())
+        if relight:
+            refiners.append(SphericalHarmonicsRelighter())
+        if iclight:
+            refiners.append(get_iclight_refiner())
+        if frequency_separation:
+            refiners.append(FrequencySeparationRefiner())
+        if temporal_stability:
+            refiners.append(CrossFrameRefiner())
+        if sdxl:
+            refiners.append(get_sdxl_refiner())
+        seam_blender = PyramidBlender() if blend_seams else None
+        return refiners or None, seam_blender
+
+    def prepare_source_face(source, additional_sources, adaface_check=False):
+        faces = []
+        images = []
+        for view in [source, *additional_sources]:
+            face = get_face_single(_face_detection_array(view))
+            if face is not None:
+                faces.append(face)
+                images.append(np.asarray(view.convert("RGB")))
+        if not faces:
+            raise gr.Error("Mənbə şəkillərində üz tapılmadı.")
+        if adaface_check and len(faces) > 1:
+            provider = get_adaface_provider()
+            embeddings = np.stack([provider.embed(image) for image in images])
+            embeddings = embeddings / np.maximum(
+                np.linalg.norm(embeddings, axis=1, keepdims=True), 1e-9
+            )
+            keep = (embeddings @ embeddings[0]) >= 0.25
+            if np.any(keep):
+                faces = [face for face, kept in zip(faces, keep) if kept]
+        return _fuse_source_faces(faces) if len(faces) > 1 else faces[0]
+
+    def swap(
+        model_name,
+        source,
+        target,
+        source_2,
+        source_3,
+        source_4,
+        face_index,
+        camera_match,
+        relight,
+        blend_seams,
+        frequency_separation,
+        liveportrait,
+        sdxl,
+        iclight,
+        adaface,
+        occlusion,
+        flame_geometry,
+        flame_fit,
+        geometry_strength,
+        consent,
+    ):
+        if not consent:
+            raise gr.Error("Davam etmək üçün istifadə hüququnuz olduğunu təsdiqləyin.")
+        if source is None or target is None:
+            raise gr.Error("Hər iki şəkli yükləyin.")
+
+        if flame_geometry and flame_fit is not None:
+            fit_path = getattr(flame_fit, "name", flame_fit)
+            fit = FlameFit.from_file(fit_path)
+            target_face = get_face_single(
+                _face_detection_array(target), int(face_index)
+            )
+            if target_face is None:
+                raise gr.Error("FLAME həndəsəsi üçün hədəf üz tapılmadı.")
+            target_points = get_landmark_provider().predict(target_face.kps)
+            warped_rgb, _ = retarget_image_to_flame(
+                np.asarray(target.convert("RGB")),
+                target_points,
+                get_flame_model(),
+                fit,
+                strength=float(geometry_strength),
+            )
+            target = Image.fromarray(warped_rgb)
+
+        additional_sources = extra_views(source_2, source_3, source_4)
+        source_face = prepare_source_face(source, additional_sources, adaface)
+        refiners, seam_blender = processing_options(
+            camera_match,
+            relight,
+            blend_seams,
+            frequency_separation,
+            liveportrait,
+            sdxl,
+            iclight,
+        )
+        result = swap_face(
+            source,
+            target,
+            model=None,
+            swapper=get_hyperswap(model_name),
+            faces_index={int(face_index)},
+            source_face=source_face,
+            face_parser=get_face_parser() if occlusion else None,
+            refiner=refiners,
+            seam_blender=seam_blender,
+            landmark_provider=get_landmark_provider(),
+        )
+        if result.path is None:
+            raise gr.Error("Şəkil emal edilə bilmədi.")
+
+        try:
+            with Image.open(result.path) as output:
+                return output.copy()
+        finally:
+            os.unlink(result.path)
+
+    def swap_video(
+        model_name,
+        source,
+        target_video,
+        source_2,
+        source_3,
+        source_4,
+        face_index,
+        camera_match,
+        relight,
+        blend_seams,
+        frequency_separation,
+        liveportrait,
+        sdxl,
+        iclight,
+        adaface,
+        occlusion,
+        flame_geometry,
+        flame_fit,
+        geometry_strength,
+        temporal_stability,
+        consent,
+        progress=gr.Progress(),
+    ):
+        if not consent:
+            raise gr.Error("Davam etmək üçün istifadə hüququnuz olduğunu təsdiqləyin.")
+        if source is None or target_video is None:
+            raise gr.Error("Üz şəklini və hədəf videonu yükləyin.")
+
+        capture = cv2.VideoCapture(target_video)
+        if not capture.isOpened():
+            capture.release()
+            raise gr.Error("Video açıla bilmədi.")
+
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if fps <= 0 or frame_count <= 0 or width <= 0 or height <= 0:
+            capture.release()
+            raise gr.Error("Videonun texniki məlumatlarını oxumaq mümkün olmadı.")
+        if frame_count / fps > MAX_VIDEO_SECONDS:
+            capture.release()
+            raise gr.Error(f"Video ən çox {MAX_VIDEO_SECONDS} saniyə ola bilər.")
+
+        output_path = None
+        output_ready = False
+        writer = None
+        try:
+            additional_sources = extra_views(source_2, source_3, source_4)
+            source_face = prepare_source_face(source, additional_sources, adaface)
+            refiners, seam_blender = processing_options(
+                camera_match,
+                relight,
+                blend_seams,
+                frequency_separation,
+                liveportrait,
+                sdxl,
+                iclight,
+                temporal_stability,
+            )
+            swapper = get_hyperswap(model_name)
+            landmark_provider = get_landmark_provider()
+            parser = get_face_parser() if occlusion else None
+            flame = None
+            fit = None
+            if flame_geometry and flame_fit is not None:
+                fit_path = getattr(flame_fit, "name", flame_fit)
+                fit = FlameFit.from_file(fit_path)
+                flame = get_flame_model()
+
+            with tempfile.TemporaryDirectory() as work_dir:
+                silent_video = os.path.join(work_dir, "silent.mp4")
+                writer = cv2.VideoWriter(
+                    silent_video,
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    fps,
+                    (width, height),
+                )
+                if not writer.isOpened():
+                    raise gr.Error("Video çıxışını yaratmaq mümkün olmadı.")
+
+                try:
+                    for index in range(frame_count):
+                        ok, frame = capture.read()
+                        if not ok:
+                            break
+                        if fit is not None:
+                            target_face = get_face_single(
+                                frame, int(face_index)
+                            )
+                            if target_face is not None:
+                                target_points = landmark_provider.predict(
+                                    target_face.kps
+                                )
+                                warped_rgb, _ = retarget_image_to_flame(
+                                    cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+                                    target_points,
+                                    flame,
+                                    fit,
+                                    strength=float(geometry_strength),
+                                )
+                                frame = cv2.cvtColor(
+                                    warped_rgb, cv2.COLOR_RGB2BGR
+                                )
+                        frame_image = Image.fromarray(
+                            cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        )
+                        result = swap_face(
+                            source,
+                            frame_image,
+                            model=None,
+                            swapper=swapper,
+                            faces_index={int(face_index)},
+                            source_face=source_face,
+                            face_parser=parser,
+                            refiner=refiners,
+                            seam_blender=seam_blender,
+                            landmark_provider=landmark_provider,
+                        )
+                        if result.path is not None:
+                            try:
+                                with Image.open(result.path) as swapped:
+                                    frame = cv2.cvtColor(
+                                        np.array(swapped.convert("RGB")),
+                                        cv2.COLOR_RGB2BGR,
+                                    )
+                            finally:
+                                os.unlink(result.path)
+                        writer.write(frame)
+                        progress(
+                            (index + 1) / frame_count,
+                            desc=f"Video emal olunur: {index + 1}/{frame_count}",
+                        )
+                finally:
+                    capture.release()
+                    writer.release()
+                    writer = None
+
+                with tempfile.NamedTemporaryFile(
+                    suffix=".mp4", delete=False
+                ) as output_file:
+                    output_path = output_file.name
+
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        silent_video,
+                        "-i",
+                        target_video,
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0?",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "ultrafast",
+                        "-crf",
+                        "23",
+                        "-c:a",
+                        "aac",
+                        "-shortest",
+                        "-movflags",
+                        "+faststart",
+                        output_path,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            output_ready = True
+            return output_path
+        except subprocess.CalledProcessError as exc:
+            raise gr.Error("Video faylını yekunlaşdırmaq mümkün olmadı.") from exc
+        finally:
+            capture.release()
+            if writer is not None:
+                writer.release()
+            if not output_ready and output_path and os.path.exists(output_path):
+                os.unlink(output_path)
+
+    with gr.Blocks(title="RoopBoost") as demo:
+        gr.Markdown(
+            "# RoopBoost\n"
+            "Yalnız istifadəsinə icazəniz olan şəxslərdən istifadə edin. "
+            f"Video limiti: {MAX_VIDEO_SECONDS} saniyə. "
+            "HyperSwap, FAN, AdaFace, BiSeNet, FLAME, IC-Light və SDXL-Turbo "
+            "çəkiləri ilk istifadədə endirilir; LivePortrait ayrıca yüklənir."
+        )
+        model_name = gr.Dropdown(
+            choices=list(HYPERSWAP_MODELS),
+            value="hyperswap_1a_256",
+            label="Əsas face-swap modeli",
+        )
+        source = gr.Image(type="pil", label="Mənbə üz şəkli")
+        with gr.Accordion("Əlavə mənbə baxışları (eyni şəxs)", open=False):
+            with gr.Row():
+                source_2 = gr.Image(type="pil", label="Mənbə 2")
+                source_3 = gr.Image(type="pil", label="Mənbə 3")
+                source_4 = gr.Image(type="pil", label="Mənbə 4")
+        with gr.Row():
+            camera_match = gr.Checkbox(
+                label="Kamera bulanıqlığını və dənələnməni uyğunlaşdır"
+            )
+            relight = gr.Checkbox(label="İşıqlandırmanı uyğunlaşdır")
+            blend_seams = gr.Checkbox(label="Kənarları çoxzolaqlı qarışdır")
+            frequency_separation = gr.Checkbox(
+                label="Dəri teksturasını frequency separation ilə uyğunlaşdır"
+            )
+        with gr.Accordion("Əlavə GPU modelləri (ilk istifadədə yüklənir)", open=False):
+            with gr.Row():
+                liveportrait = gr.Checkbox(
+                    label="LivePortrait: hədəfin mimika və baş hərəkəti"
+                )
+                sdxl = gr.Checkbox(
+                    label="SDXL-Turbo: üz crop keyfiyyət refiner-i"
+                )
+                iclight = gr.Checkbox(
+                    label="IC-Light: neyral işıqlandırma"
+                )
+            with gr.Row():
+                adaface = gr.Checkbox(
+                    label="AdaFace: çoxmənbə uyğunluğunu yoxla"
+                )
+                occlusion = gr.Checkbox(
+                    label="BiSeNet: saç / eynək / papaq oklüziyasını qoru"
+                )
+        with gr.Accordion("FLAME həndəsə (isteğe bağlı)", open=False):
+            with gr.Row():
+                flame_geometry = gr.Checkbox(
+                    label="FLAME fit ilə hədəf həndəsəsini uyğunlaşdır"
+                )
+                geometry_strength = gr.Slider(
+                    0.0,
+                    1.0,
+                    value=0.35,
+                    step=0.05,
+                    label="Həndəsə gücü",
+                )
+            flame_fit = gr.File(
+                label="FLAME fit (.npz / .json)",
+                file_types=[".npz", ".json"],
+            )
+        consent = gr.Checkbox(
+            label="Bu şəkil və videodan istifadə etməyə icazəm var",
+            value=False,
+        )
+        with gr.Tabs():
+            with gr.Tab("Şəkil"):
+                target = gr.Image(type="pil", label="Hədəf şəkil")
+                face_index = gr.Slider(
+                    0, 10, value=0, step=1, label="Hədəfdəki üz indeksi"
+                )
+                submit = gr.Button("Şəkli emal et", variant="primary")
+                output = gr.Image(type="pil", label="Nəticə")
+                submit.click(
+                    swap,
+                    inputs=[
+                        model_name,
+                        source,
+                        target,
+                        source_2,
+                        source_3,
+                        source_4,
+                        face_index,
+                        camera_match,
+                        relight,
+                        blend_seams,
+                        frequency_separation,
+                        liveportrait,
+                        sdxl,
+                        iclight,
+                        adaface,
+                        occlusion,
+                        flame_geometry,
+                        flame_fit,
+                        geometry_strength,
+                        consent,
+                    ],
+                    outputs=output,
+                )
+            with gr.Tab("Video"):
+                target_video = gr.Video(
+                    sources=["upload"], label="Hədəf video"
+                )
+                video_face_index = gr.Slider(
+                    0, 10, value=0, step=1, label="Videodakı üz indeksi"
+                )
+                video_submit = gr.Button("Videonu emal et", variant="primary")
+                video_output = gr.Video(label="Nəticə video")
+                temporal_stability = gr.Checkbox(
+                    label="Kadrlar arası sabitlik (optik axın)"
+                )
+                video_submit.click(
+                    swap_video,
+                    inputs=[
+                        model_name,
+                        source,
+                        target_video,
+                        source_2,
+                        source_3,
+                        source_4,
+                        video_face_index,
+                        camera_match,
+                        relight,
+                        blend_seams,
+                        frequency_separation,
+                        liveportrait,
+                        sdxl,
+                        iclight,
+                        adaface,
+                        occlusion,
+                        flame_geometry,
+                        flame_fit,
+                        geometry_strength,
+                        temporal_stability,
+                        consent,
+                    ],
+                    outputs=video_output,
+                )
+
+    server = FastAPI()
+    return gr.mount_gradio_app(
+        server, demo, path="/", auth=auth, max_file_size="100mb"
+    )
+
+
+@app.function(
+    image=image,
+    cpu=4,
+    memory=16384,
+    timeout=3600,
+    volumes={MODEL_ROOT: model_volume},
+)
+def prefetch_assets():
+    """Download every optional model into the persistent volume.
+
+    Run once with ``modal run modal_app.py::prefetch_assets`` before exposing
+    the UI if you want cold starts to avoid first-use downloads.
+    """
+    import sys
+
+    sys.path.insert(0, "/root/roopboost")
+
+    from huggingface_hub import hf_hub_download, snapshot_download
+    from scripts.flame_identity.flame import convert_flame_pickle
+
+    root = Path(MODEL_ROOT)
+    root.mkdir(parents=True, exist_ok=True)
+
+    for repo_id, filename, revision, folder in (
+        (ADAFACE_REPO, ADAFACE_FILE, ADAFACE_REVISION, "adaface"),
+        (BISENET_REPO, BISENET_FILE, BISENET_REVISION, "face_parser"),
+        (LANDMARK_REPO, "fan_68_5.onnx", LANDMARK_REVISION, "landmarks"),
+        (FLAME_REPO, FLAME_MODEL_FILE, FLAME_REVISION, "flame_source"),
+        (
+            FLAME_LANDMARK_REPO,
+            FLAME_LANDMARK_FILE,
+            FLAME_LANDMARK_REVISION,
+            "flame_landmarks",
+        ),
+        (ICLIGHT_REPO, ICLIGHT_FILE, ICLIGHT_REVISION, "iclight"),
+    ):
+        hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            revision=revision,
+            local_dir=str(root / folder),
+        )
+
+    for model_name in HYPERSWAP_MODELS:
+        hf_hub_download(
+            repo_id=HYPERSWAP_REPO,
+            filename=f"{model_name}.onnx",
+            revision=HYPERSWAP_REVISION,
+            local_dir=str(root / "hyperswap"),
+        )
+
+    snapshot_download(
+        repo_id=LIVEPORTRAIT_REPO,
+        revision=LIVEPORTRAIT_REVISION,
+        local_dir=str(root / "liveportrait_weights"),
+        allow_patterns=[
+            "insightface/models/buffalo_l/*.onnx",
+            "liveportrait/base_models/*.pth",
+            "liveportrait/landmark.onnx",
+            "liveportrait/retargeting_models/*.pth",
+        ],
+    )
+    snapshot_download(
+        repo_id=SDXL_REPO,
+        revision=SDXL_REVISION,
+        cache_dir=str(root / "hf_cache"),
+        allow_patterns=["**/*.json", "**/*.txt", "**/*.safetensors"],
+    )
+    snapshot_download(
+        repo_id=ICLIGHT_BASE_REPO,
+        revision=ICLIGHT_BASE_REVISION,
+        cache_dir=str(root / "hf_cache"),
+        allow_patterns=["**/*.json", "**/*.txt", "**/*.safetensors"],
+    )
+
+    convert_flame_pickle(
+        root / "flame_source" / FLAME_MODEL_FILE,
+        root / "flame" / "flame2020.npz",
+        landmark_embedding_path=root / "flame_landmarks" / FLAME_LANDMARK_FILE,
+    )
+
+    from insightface.app import FaceAnalysis
+
+    FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"]).prepare(
+        ctx_id=-1
+    )
+    model_volume.commit()
+    return "all model assets are available"

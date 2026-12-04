@@ -13,8 +13,6 @@ import insightface
 import onnxruntime
 from scripts.cimage import convert_to_sd
 
-from modules.face_restoration import FaceRestoration, restore_faces
-from modules.upscaler import Upscaler, UpscalerData
 from scripts.roop_logging import logger
 
 providers = ["CPUExecutionProvider"]
@@ -23,13 +21,14 @@ providers = ["CPUExecutionProvider"]
 @dataclass
 class UpscaleOptions:
     scale: int = 1
-    upscaler: UpscalerData = None
+    upscaler: Any = None
     upscale_visibility: float = 0.5
-    face_restorer: FaceRestoration = None
+    face_restorer: Any = None
     restorer_visibility: float = 0.5
 
 FS_MODEL = None
 CURRENT_FS_MODEL_PATH = None
+FACE_ANALYSER = None
 
 
 def getFaceSwapModel(model_path: str):
@@ -40,6 +39,15 @@ def getFaceSwapModel(model_path: str):
         FS_MODEL = insightface.model_zoo.get_model(model_path, providers=providers)
 
     return FS_MODEL
+
+
+def _get_face_analyser():
+    global FACE_ANALYSER
+    if FACE_ANALYSER is None:
+        FACE_ANALYSER = insightface.app.FaceAnalysis(
+            name="buffalo_l", providers=providers
+        )
+    return FACE_ANALYSER
 
 
 def upscale_image(image: Image, upscale_options: UpscaleOptions):
@@ -73,7 +81,7 @@ def upscale_image(image: Image, upscale_options: UpscaleOptions):
 
 
 def get_face_single(img_data: np.ndarray, face_index=0, det_size=(640, 640)):
-    face_analyser = insightface.app.FaceAnalysis(name="buffalo_l", providers=providers)
+    face_analyser = _get_face_analyser()
     face_analyser.prepare(ctx_id=0, det_size=det_size)
     face = face_analyser.get(img_data)
 
@@ -151,12 +159,26 @@ def _fuse_source_faces(source_faces: Sequence[Any]) -> Any:
 
 def _face_points(face: Any) -> np.ndarray:
     """Best available landmark set for a detected insightface face."""
-    for attribute in ("landmark_3d_68", "landmark_2d_106", "landmark_2d_68"):
+    for attribute in ("landmark_3d_68", "landmark_2d_68"):
         points = getattr(face, attribute, None)
         if points is not None:
             array = np.asarray(points, dtype=np.float64)
             if array.ndim == 2 and array.shape[0] >= 3 and array.shape[1] >= 2:
                 return array[:, :2]
+
+    points = getattr(face, "_roopboost_landmark_68", None)
+    if points is None and hasattr(face, "get"):
+        points = face.get("_roopboost_landmark_68")
+    if points is not None:
+        array = np.asarray(points, dtype=np.float64)
+        if array.shape == (68, 2):
+            return array
+
+    points = getattr(face, "landmark_2d_106", None)
+    if points is not None:
+        array = np.asarray(points, dtype=np.float64)
+        if array.ndim == 2 and array.shape[0] >= 3 and array.shape[1] >= 2:
+            return array[:, :2]
 
     keypoints = getattr(face, "kps", None)
     if keypoints is not None:
@@ -279,9 +301,11 @@ def swap_face(
     include_lips: bool = True,
     include_neck: bool = False,
     swapper: Any = None,
+    source_face: Any = None,
     preserve_mouth: bool = True,
     mouth_strength: float = 1.0,
     lip_color: float = 0.0,
+    landmark_provider: Any = None,
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
 
@@ -316,19 +340,20 @@ def swap_face(
         source_views = [_as_pil_image(source_img)]
         source_views.extend(_as_pil_image(item) for item in (source_images or []))
 
-        source_faces = []
-        for view in source_views:
-            face = get_face_single(_face_detection_array(view), face_index=0)
-            if face is not None:
-                source_faces.append(face)
+        if source_face is None:
+            source_faces = []
+            for view in source_views:
+                face = get_face_single(_face_detection_array(view), face_index=0)
+                if face is not None:
+                    source_faces.append(face)
+            if source_faces:
+                source_face = (
+                    _fuse_source_faces(source_faces)
+                    if len(source_faces) > 1
+                    else source_faces[0]
+                )
 
-        if source_faces:
-            source_face = (
-                _fuse_source_faces(source_faces)
-                if len(source_faces) > 1
-                else source_faces[0]
-            )
-
+        if source_face is not None:
             target_bgr = cv2.cvtColor(np.array(target_img), cv2.COLOR_RGB2BGR)
             result = target_bgr
             model_path = (
@@ -358,6 +383,17 @@ def swap_face(
             for face_num in faces_index:
                 target_face = get_face_single(target_bgr, face_index=face_num)
                 if target_face is not None:
+                    if landmark_provider is not None:
+                        keypoints = getattr(target_face, "kps", None)
+                        if keypoints is None and hasattr(target_face, "get"):
+                            keypoints = target_face.get("kps")
+                        points68 = landmark_provider.predict(keypoints)
+                        if isinstance(target_face, dict):
+                            target_face["_roopboost_landmark_68"] = points68
+                        else:
+                            setattr(
+                                target_face, "_roopboost_landmark_68", points68
+                            )
                     target_faces.append(target_face)
                     if swapper is not None:
                         result = swapper.swap(result, source_face, target_face)

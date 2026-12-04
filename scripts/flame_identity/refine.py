@@ -292,6 +292,8 @@ class SDXLTurboRefiner(DiffusionRefiner):
         *,
         device: str = "cuda",
         torch_dtype: Any = "float16",
+        revision: Optional[str] = None,
+        cache_dir: Optional[Union[str, Path]] = None,
         **kwargs: Any,
     ) -> "SDXLTurboRefiner":
         """Load an SDXL-Turbo img2img pipeline lazily (torch/diffusers needed)."""
@@ -306,6 +308,10 @@ class SDXLTurboRefiner(DiffusionRefiner):
         load_kwargs: dict = {"torch_dtype": dtype}
         if dtype == torch.float16:
             load_kwargs["variant"] = "fp16"
+        if revision is not None:
+            load_kwargs["revision"] = revision
+        if cache_dir is not None:
+            load_kwargs["cache_dir"] = str(cache_dir)
         pipeline = AutoPipelineForImage2Image.from_pretrained(
             model_id, **load_kwargs
         )

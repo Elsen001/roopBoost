@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Protocol, Sequence, runtime_checkable
 
+import cv2
 import numpy as np
 
 from .align import align_face, five_points_from_68
@@ -141,6 +142,85 @@ class InsightFaceProvider:
                 "(e.g. dlib/mediapipe wrapper) via CallableProvider."
             )
         return validate_landmarks(np.asarray(points)[:, :2])
+
+
+class FaceFusion68LandmarkProvider:
+    """Estimate 68 iBUG points from five face landmarks with FaceFusion FAN."""
+
+    _FFHQ_TEMPLATE = np.asarray(
+        [
+            [0.37691676, 0.46864664],
+            [0.62285697, 0.46912813],
+            [0.50123859, 0.61331904],
+            [0.39308822, 0.72541100],
+            [0.61150205, 0.72490465],
+        ],
+        dtype=np.float32,
+    )
+
+    def __init__(
+        self,
+        model_path: Optional[str | Path] = None,
+        *,
+        session: Any = None,
+        providers: Optional[Sequence[str]] = None,
+    ) -> None:
+        if model_path is None and session is None:
+            raise ValueError("pass model_path or an ONNX session")
+        self.model_path = Path(model_path).expanduser() if model_path else None
+        self._session = session
+        self.providers = list(
+            providers or ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        )
+
+    def _ensure_session(self) -> Any:
+        if self._session is not None:
+            return self._session
+        if self.model_path is None or not self.model_path.is_file():
+            raise LandmarksUnavailable(
+                f"68-point model not found: {self.model_path}"
+            )
+        try:
+            import onnxruntime
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise LandmarksUnavailable(
+                "onnxruntime is required for FaceFusion68LandmarkProvider"
+            ) from exc
+        self._session = onnxruntime.InferenceSession(
+            str(self.model_path), providers=self.providers
+        )
+        return self._session
+
+    def predict(self, points5: Sequence[Sequence[float]]) -> np.ndarray:
+        points = np.asarray(points5, dtype=np.float32)
+        if points.shape != (5, 2) or not np.all(np.isfinite(points)):
+            raise LandmarksUnavailable(
+                f"expected five finite 2D face landmarks, got {points.shape}"
+            )
+
+        matrix, _ = cv2.estimateAffinePartial2D(
+            points,
+            self._FFHQ_TEMPLATE,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=100,
+        )
+        if matrix is None:
+            raise LandmarksUnavailable(
+                "could not align five landmarks for the 68-point model"
+            )
+        aligned = cv2.transform(points[None], matrix).astype(np.float32)
+        outputs = self._ensure_session().run(None, {"input": aligned})
+        prediction = np.asarray(outputs[0], dtype=np.float32)
+        if prediction.ndim == 3 and prediction.shape[0] == 1:
+            prediction = prediction[0]
+        if prediction.shape != (68, 2):
+            raise LandmarksUnavailable(
+                f"68-point model returned unsupported shape {prediction.shape}"
+            )
+        mapped = cv2.transform(
+            prediction[None], cv2.invertAffineTransform(matrix)
+        )[0]
+        return validate_landmarks(mapped)
 
 
 class ArrayEmbeddingProvider:

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
@@ -56,6 +57,159 @@ def find_flame_model() -> Optional[Path]:
                 for candidate in sorted(folder.glob(pattern)):
                     return candidate
     return None
+
+
+class _StoredState:
+    """Placeholder for chumpy / scipy objects stored inside FLAME pickles."""
+
+    def __init__(self, state: Optional[Mapping[str, Any]] = None) -> None:
+        self.state: Mapping[str, Any] = state or {}
+
+    def __setstate__(self, state: Mapping[str, Any]) -> None:
+        if (
+            isinstance(state, Mapping)
+            and set(state) == {"state"}
+            and isinstance(state["state"], Mapping)
+        ):
+            state = state["state"]
+        self.state = state
+
+
+class _FlameUnpickler(pickle.Unpickler):
+    """Load the chumpy/scipy objects used by the official FLAME pickle."""
+
+    def find_class(self, module: str, name: str):  # type: ignore[override]
+        if module == "chumpy.ch" and name == "Ch":
+            return _StoredState
+        if module == "scipy.sparse.csc" and name == "csc_matrix":
+            return _StoredState
+        return super().find_class(module, name)
+
+
+def _pickle_array(value: Any, key: str = "x") -> np.ndarray:
+    if isinstance(value, _StoredState):
+        value = value.state[key]
+    return np.asarray(value, dtype=np.float64)
+
+
+def convert_flame_pickle(
+    model_path: str | Path,
+    output_path: str | Path,
+    *,
+    landmark_embedding_path: Optional[str | Path] = None,
+    shape_components: int = 300,
+    expression_components: int = 100,
+) -> Path:
+    """Convert the official chumpy FLAME2020 pickle to a portable ``.npz``.
+
+    The official ``generic_model.pkl`` stores ``shapedirs`` as a chumpy array
+    and contains 300 shape + 100 expression components.  This keeps the shape
+    and expression bases separate, copies the face topology, and optionally
+    merges a 68-landmark embedding (either a dense ``(N, 68)`` array or the
+    FaceFusion barycentric ``lmk_face_idx`` / ``lmk_b_coords`` pair).
+    """
+    model_path = Path(model_path).expanduser()
+    output_path = Path(output_path).expanduser()
+    if not model_path.is_file():
+        raise ModelNotFound(f"FLAME pickle not found: {model_path}")
+
+    with open(model_path, "rb") as handle:
+        data = _FlameUnpickler(handle, encoding="latin1").load()
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{model_path} does not contain a FLAME mapping")
+
+    v_template = _pickle_array(data["v_template"]).reshape(-1, 3)
+    directions = _pickle_array(data["shapedirs"])
+    if directions.ndim == 2:
+        if directions.shape[0] != v_template.shape[0] * 3:
+            raise ValueError(f"unexpected shapedirs shape {directions.shape}")
+        directions = directions.reshape(v_template.shape[0], 3, -1)
+    if directions.ndim != 3 or directions.shape[:2] != (
+        v_template.shape[0],
+        3,
+    ):
+        raise ValueError(f"unexpected shapedirs shape {directions.shape}")
+
+    n_shape = min(max(0, int(shape_components)), directions.shape[2])
+    n_expression = min(
+        max(0, int(expression_components)), directions.shape[2] - n_shape
+    )
+    if n_shape <= 0:
+        raise ValueError("FLAME model has no shape components")
+
+    payload: Dict[str, np.ndarray] = {
+        "v_template": v_template.astype(np.float32),
+        "shapedirs": directions[:, :, :n_shape].astype(np.float32),
+    }
+    if n_expression:
+        payload["expressiondirs"] = directions[
+            :, :, n_shape : n_shape + n_expression
+        ].astype(np.float32)
+
+    faces = data.get("f", data.get("faces"))
+    if faces is not None:
+        payload["f"] = np.asarray(faces, dtype=np.int32).reshape(-1, 3)
+
+    if landmark_embedding_path is not None:
+        embedding_path = Path(landmark_embedding_path).expanduser()
+        if not embedding_path.is_file():
+            raise ModelNotFound(f"landmark embedding not found: {embedding_path}")
+        loaded = np.load(embedding_path, allow_pickle=True)
+        if isinstance(loaded, np.ndarray) and loaded.dtype == object:
+            loaded = loaded.item()
+        if hasattr(loaded, "files"):
+            loaded = {key: loaded[key] for key in loaded.files}
+        if isinstance(loaded, Mapping):
+            if "landmark_embedding" in loaded:
+                payload["landmark_embedding"] = np.asarray(
+                    loaded["landmark_embedding"], dtype=np.float32
+                )
+            elif (
+                ("lmk_face_idx" in loaded and "lmk_b_coords" in loaded)
+                or (
+                    "static_lmk_faces_idx" in loaded
+                    and "static_lmk_bary_coords" in loaded
+                )
+            ):
+                face_key = (
+                    "lmk_face_idx"
+                    if "lmk_face_idx" in loaded
+                    else "static_lmk_faces_idx"
+                )
+                bary_key = (
+                    "lmk_b_coords"
+                    if "lmk_b_coords" in loaded
+                    else "static_lmk_bary_coords"
+                )
+                payload["landmark_faces"] = np.asarray(
+                    loaded[face_key], dtype=np.int32
+                ).reshape(-1)
+                payload["landmark_barycentric"] = np.asarray(
+                    loaded[bary_key], dtype=np.float32
+                ).reshape(-1, 3)
+        else:
+            array = np.asarray(loaded)
+            if array.shape == (v_template.shape[0], 68):
+                payload["landmark_embedding"] = array.astype(np.float32)
+            else:
+                raise ValueError(
+                    f"unsupported landmark embedding shape {array.shape}"
+                )
+
+    if "landmark_faces" in payload and "f" in payload:
+        faces_array = payload["f"]
+        landmark_faces = payload["landmark_faces"]
+        if (
+            landmark_faces.size != 68
+            or landmark_faces.min() < 0
+            or landmark_faces.max() >= faces_array.shape[0]
+        ):
+            payload.pop("landmark_faces", None)
+            payload.pop("landmark_barycentric", None)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(output_path, **payload)
+    return output_path
 
 
 def _as_basis(array: np.ndarray, n_vertices: int) -> Optional[np.ndarray]:
@@ -170,6 +324,38 @@ class FlameModel:
                 if "landmark_embedding" in keys
                 else None
             )
+            face_key = next((k for k in ("f", "faces") if k in keys), None)
+            self.faces = (
+                np.asarray(data[face_key], dtype=np.int64).reshape(-1, 3)
+                if face_key
+                else None
+            )
+            self.landmark_faces = (
+                np.asarray(data["landmark_faces"], dtype=np.int64).reshape(-1)
+                if "landmark_faces" in keys
+                else None
+            )
+            self.landmark_barycentric = (
+                np.asarray(data["landmark_barycentric"], dtype=np.float64).reshape(
+                    -1, 3
+                )
+                if "landmark_barycentric" in keys
+                else None
+            )
+
+        if (
+            self.landmark_faces is not None
+            and self.landmark_barycentric is not None
+            and (
+                self.faces is None
+                or self.landmark_faces.size != 68
+                or self.landmark_barycentric.shape != (68, 3)
+                or self.landmark_faces.min() < 0
+                or self.landmark_faces.max() >= self.faces.shape[0]
+            )
+        ):
+            self.landmark_faces = None
+            self.landmark_barycentric = None
 
         self._indices = (
             np.asarray(landmark_indices, dtype=np.int64)
@@ -230,6 +416,12 @@ class FlameModel:
         expression: Optional[Sequence[float]] = None,
     ) -> np.ndarray:
         verts = self.vertices(shape=shape, expression=expression)
+        if self.landmark_faces is not None and self.landmark_barycentric is not None:
+            triangles = self.faces[self.landmark_faces]
+            corners = verts[triangles]
+            return np.einsum(
+                "lj,ljc->lc", self.landmark_barycentric, corners
+            )
         return verts[self.landmark_indices()]
 
 

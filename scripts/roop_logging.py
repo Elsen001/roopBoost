@@ -2,7 +2,12 @@ import logging
 import copy
 import sys
 
-from modules import shared
+try:
+    from modules import shared
+except ModuleNotFoundError as exc:
+    if exc.name != "modules":
+        raise
+    shared = None
 
 
 class ColoredFormatter(logging.Formatter):
@@ -36,6 +41,8 @@ if not logger.handlers:
     logger.addHandler(handler)
 
 # Configure logger
-loglevel_string = getattr(shared.cmd_opts, "controlnet_loglevel", "INFO")
+loglevel_string = getattr(
+    getattr(shared, "cmd_opts", None), "controlnet_loglevel", "INFO"
+)
 loglevel = getattr(logging, loglevel_string.upper(), "info")
 logger.setLevel(loglevel)

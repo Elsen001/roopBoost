@@ -82,7 +82,7 @@ image = (
         "ffmpeg-python==0.2.0",
         "scikit-image==0.24.0",
         "albumentations==1.4.10",
-        "albucore==0.0.17",
+        "albucore==0.0.16",
         "matplotlib==3.9.0",
         "tyro==0.8.5",
         "pykalman==0.9.7",

@@ -456,6 +456,22 @@ def apply_camera_profile(
     return result
 
 
+def _is_sharper(
+    image: np.ndarray, target_sharpness: float, mask: np.ndarray, *, tolerance: float = 0.02
+) -> bool:
+    """True when ``image`` carries more detail than the reference already has.
+
+    Motion blur is a *degradation*: it may only be applied when the swap is
+    sharper than the target.  Structured edges (glasses, hair) can fool the
+    directional estimator into reporting a long motion blur on a perfectly sharp
+    frame; without this gate an 11 px blur was smeared over a sharp target and
+    destroyed the swap's identity.
+    """
+    return estimate_sharpness(image, mask=mask) > float(target_sharpness) * (
+        1.0 + tolerance
+    )
+
+
 def match_camera_characteristics(
     swapped: np.ndarray,
     reference: np.ndarray,
@@ -489,9 +505,10 @@ def match_camera_characteristics(
     result = source
 
     if blur and measured.motion_length > 0.0:
-        length = max(1.0, measured.motion_length * strength)
-        blurred = _blurred(result, 0.0, measured.motion_angle, length)
-        result = _apply_mask(result, blurred, region)
+        if _is_sharper(result, measured.sharpness, region):
+            length = max(1.0, measured.motion_length * strength)
+            blurred = _blurred(result, 0.0, measured.motion_angle, length)
+            result = _apply_mask(result, blurred, region)
 
     if blur and strength > 0.0:
         result = _match_sharpness(
@@ -571,13 +588,14 @@ class CameraMatcher:
         result = source
 
         if self.blur and measured.motion_length > 0.0 and self.strength > 0.0:
-            blurred = _blurred(
-                result,
-                0.0,
-                measured.motion_angle,
-                max(1.0, measured.motion_length * self.strength),
-            )
-            result = _apply_mask(result, blurred, region)
+            if _is_sharper(result, measured.sharpness, region):
+                blurred = _blurred(
+                    result,
+                    0.0,
+                    measured.motion_angle,
+                    max(1.0, measured.motion_length * self.strength),
+                )
+                result = _apply_mask(result, blurred, region)
 
         if self.blur and self.strength > 0.0:
             result = _match_sharpness(

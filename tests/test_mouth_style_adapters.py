@@ -47,7 +47,12 @@ from scripts.flame_identity import (
     transfer_catchlight,
     transfer_lip_color,
 )
-from scripts.flame_identity.align import five_points_from_68
+from scripts.flame_identity.align import (
+    align_face,
+    arcface_128_template,
+    arcface_template,
+    five_points_from_68,
+)
 from scripts.flame_identity.landmarks import (
     TEMPLATE_68,
     apply_similarity,
@@ -380,6 +385,66 @@ def test_hyperswap_pastes_back_only_inside_the_face():
     assert output.dtype == np.uint8
     assert output[64, 64].mean() > 20          # face receives the crop
     np.testing.assert_array_equal(output[0, 0], image[0, 0])  # corner is intact
+
+
+def test_arcface_128_template_matches_facefusion_not_112():
+    """HyperSwap must use FaceFusion's normalised ``arcface_128`` crop."""
+    expected = np.array(
+        [
+            [0.36167656, 0.40387734],
+            [0.63696719, 0.40235469],
+            [0.50019687, 0.56044219],
+            [0.38710391, 0.72160547],
+            [0.61507734, 0.72034453],
+        ]
+    ) * 256.0
+    template = arcface_128_template(256)
+    np.testing.assert_allclose(template, expected, atol=1e-6)
+
+    # Scaling the 112px template is *not* equivalent: at 256px the left eye lands
+    # >10px away, which is the misalignment that broke 256px swaps.
+    wrong = arcface_template(256)
+    assert np.linalg.norm(template[0] - wrong[0]) > 10.0
+
+
+def test_align_face_arcface_128_maps_landmarks_onto_template():
+    size = 256
+    kps = arcface_128_template(size) * 1.4 + np.array([-80.0, -60.0])
+    image = np.zeros((512, 512, 3), dtype=np.uint8)
+
+    _, matrix = align_face(
+        image, kps=kps, size=size, template="arcface_128"
+    )
+    mapped = cv2.transform(kps.reshape(1, -1, 2), matrix).reshape(-1, 2)
+    np.testing.assert_allclose(mapped, arcface_128_template(size), atol=1e-6)
+
+
+def test_hyperswap_feeds_arcface_128_crop_to_model():
+    """The crop handed to the ONNX model must be the 128 template crop."""
+    size = 256
+    kps = arcface_128_template(size) * 1.5 + np.array([60.0, 90.0])
+    image = np.zeros((600, 600, 3), dtype=np.uint8)
+    ex, ey = np.round(kps[0]).astype(int)
+    image[ey - 3 : ey + 4, ex - 3 : ex + 4] = 255
+
+    captured = {}
+
+    def runner(crop, vector, source_crop):
+        captured["crop"] = crop.copy()
+        return np.zeros_like(crop)
+
+    target = SimpleNamespace(kps=kps.astype(np.float32))
+    source = SimpleNamespace(
+        normed_embedding=np.ones(512, dtype=np.float32) / np.sqrt(512.0)
+    )
+    HyperSwap256(runner=runner, input_size=size).swap(image, source, target)
+
+    crop = captured["crop"].astype(np.int32)
+    ys, xs = np.where(crop.sum(axis=2) > 200 * 3)
+    assert xs.size > 0
+    tx, ty = arcface_128_template(size)[0]
+    assert abs(float(xs.mean()) - tx) < 4.0
+    assert abs(float(ys.mean()) - ty) < 4.0
 
 
 # --------------------------------------------------------------------------- #

@@ -22,6 +22,7 @@ from .async_pipeline import AsyncPipeline, ProcessedFrame
 from .blending import (
     PyramidBlender,
     collapse_laplacian,
+    cover_changed_region,
     default_levels,
     gaussian_pyramid,
     laplacian_pyramid,
@@ -42,11 +43,14 @@ from .camera import (
 )
 from .align import (
     ARCFACE_TEMPLATE_112,
+    ARCFACE_TEMPLATE_128,
     align_face,
+    arcface_128_template,
     arcface_template,
     estimate_norm,
     five_points_from_68,
     invert_affine,
+    resolve_template,
 )
 from .catchlight import (
     Catchlight,
@@ -343,6 +347,7 @@ __all__ = [
     "composite_with_parsing",
     "convert_flame_pickle",
     "cosine_similarity",
+    "cover_changed_region",
     "default_levels",
     "derive_forehead_points",
     "describe_swapper_model",
@@ -399,6 +404,7 @@ __all__ = [
     "pyramid_blend",
     "relight",
     "relight_face",
+    "resolve_template",
     "retarget_identity_geometry",
     "retarget_landmarks",
     "select_swapper_model",
@@ -417,6 +423,7 @@ __all__ = [
     "warp_with_forehead",
     # 256px swapper / LivePortrait / AdaFace / mouth / catchlight / texture
     "ARCFACE_TEMPLATE_112",
+    "ARCFACE_TEMPLATE_128",
     "AdaFaceEmbeddingProvider",
     "Catchlight",
     "ExpressionSignature",
@@ -439,6 +446,7 @@ __all__ = [
     "PARSER_INNER_MOUTH_LABELS",
     "SDXLTurboRefiner",
     "align_face",
+    "arcface_128_template",
     "arcface_template",
     "catchlight_mask",
     "estimate_head_pose",

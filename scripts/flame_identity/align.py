@@ -28,15 +28,42 @@ ARCFACE_TEMPLATE_112 = np.array(
     dtype=np.float64,
 )
 
+#: Normalised 5-point template used by FaceFusion's ``arcface_128`` warp.
+#:
+#: This is *not* a rescaling of :data:`ARCFACE_TEMPLATE_112`: at the same
+#: output size it places the eyes higher and the mouth slightly higher, so the
+#: face occupies a smaller part of the frame.  HyperSwap (and every FaceFusion
+#: ``arcface_128`` swapper) was trained on this crop, so using the 112 template
+#: zooms the face in by ~14% and shifts it down by ~26% -- exactly the kind of
+#: misalignment that makes a swap look unchanged / smeared.
+ARCFACE_TEMPLATE_128 = np.array(
+    [
+        [0.36167656, 0.40387734],  # left eye (image left)
+        [0.63696719, 0.40235469],  # right eye
+        [0.50019687, 0.56044219],  # nose tip
+        [0.38710391, 0.72160547],  # left mouth corner
+        [0.61507734, 0.72034453],  # right mouth corner
+    ],
+    dtype=np.float64,
+)
 
-def arcface_template(size: int | Tuple[int, int] = 112) -> np.ndarray:
-    """Return the 5-point template scaled to ``size``."""
+#: Accepted names for :func:`estimate_norm` / :func:`align_face`.
+TEMPLATES = ("arcface_112", "arcface_128", "facefusion")
+
+
+def _template_scale(size: int | Tuple[int, int]) -> Tuple[int, int]:
     if isinstance(size, (tuple, list)):
         width, height = int(size[0]), int(size[1])
     else:
         width = height = int(size)
     if width < 16 or height < 16:
         raise ValueError("alignment size must be at least 16x16")
+    return width, height
+
+
+def arcface_template(size: int | Tuple[int, int] = 112) -> np.ndarray:
+    """Return the 112px-style 5-point template scaled to ``size``."""
+    width, height = _template_scale(size)
     return np.stack(
         [
             ARCFACE_TEMPLATE_112[:, 0] * width / 112.0,
@@ -44,6 +71,47 @@ def arcface_template(size: int | Tuple[int, int] = 112) -> np.ndarray:
         ],
         axis=1,
     )
+
+
+def arcface_128_template(size: int | Tuple[int, int] = 128) -> np.ndarray:
+    """Return the FaceFusion ``arcface_128`` template scaled to ``size``.
+
+    ``size`` is interpreted as ``(width, height)`` when a tuple/list is given.
+    """
+    width, height = _template_scale(size)
+    return np.stack(
+        [
+            ARCFACE_TEMPLATE_128[:, 0] * width,
+            ARCFACE_TEMPLATE_128[:, 1] * height,
+        ],
+        axis=1,
+    )
+
+
+def resolve_template(
+    template: Optional[str | Sequence[Sequence[float]]],
+    size: int | Tuple[int, int],
+) -> np.ndarray:
+    """Resolve a template name (or explicit array) to pixel coordinates."""
+    if template is None:
+        return arcface_template(size)
+    if isinstance(template, str):
+        if template == "arcface_112":
+            return arcface_template(size)
+        if template in ("arcface_128", "facefusion"):
+            return arcface_128_template(size)
+        raise ValueError(
+            f"unknown alignment template {template!r}; expected one of {TEMPLATES}"
+        )
+    points = np.asarray(template, dtype=np.float64).reshape(-1, 2)
+    if points.shape[0] != 5:
+        raise ValueError("a custom alignment template needs exactly five points")
+    width, height = _template_scale(size)
+    # Normalised templates (0..~1) are scaled to the requested size; pixel-space
+    # templates are used as-is.
+    if float(points.max()) <= 2.0:
+        points = points * np.array([width, height], dtype=np.float64)
+    return points
 
 
 def five_points_from_68(points68: Sequence[Sequence[float]]) -> np.ndarray:
@@ -62,17 +130,23 @@ def five_points_from_68(points68: Sequence[Sequence[float]]) -> np.ndarray:
 def estimate_norm(
     kps: Sequence[Sequence[float]],
     size: int | Tuple[int, int] = 112,
+    *,
+    template: Optional[str | Sequence[Sequence[float]]] = None,
 ) -> np.ndarray:
     """Similarity matrix mapping image keypoints onto the canonical template.
 
     Returns a ``2x3`` affine matrix.  Using the same least-squares similarity
     fit as the retargeting code keeps the result deterministic and avoids the
     occasionally unstable RANSAC path of ``cv2.estimateAffinePartial2D``.
+
+    ``template`` selects the canonical pose: ``None`` / ``"arcface_112"`` (the
+    default, used by recognition models), ``"arcface_128"`` / ``"facefusion"``
+    (HyperSwap / FaceFusion swappers), or an explicit ``(5, 2)`` array.
     """
     source = np.asarray(kps, dtype=np.float64).reshape(-1, 2)
     if source.shape[0] < 5:
         raise ValueError("alignment needs five keypoints")
-    target = arcface_template(size)
+    target = resolve_template(template, size)
     scale, rot, t = similarity_fit(source[:5], target)
     matrix = np.zeros((2, 3), dtype=np.float64)
     matrix[:, :2] = scale * rot
@@ -86,11 +160,13 @@ def align_face(
     kps: Optional[Sequence[Sequence[float]]] = None,
     points68: Optional[Sequence[Sequence[float]]] = None,
     size: int | Tuple[int, int] = 112,
+    template: Optional[str | Sequence[Sequence[float]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Crop and align a face; returns ``(aligned_rgb, matrix)``.
 
     ``matrix`` maps original image coordinates to the aligned crop, so it can be
-    inverted with :func:`invert_affine` for paste-back.
+    inverted with :func:`invert_affine` for paste-back.  ``template`` has the
+    same meaning as in :func:`estimate_norm`.
     """
     if kps is None:
         if points68 is None:
@@ -100,7 +176,7 @@ def align_face(
         width, height = int(size[0]), int(size[1])
     else:
         width = height = int(size)
-    matrix = estimate_norm(kps, (width, height))
+    matrix = estimate_norm(kps, (width, height), template=template)
     crop = cv2.warpAffine(
         np.asarray(image_rgb),
         matrix,
@@ -118,9 +194,13 @@ def invert_affine(matrix: np.ndarray) -> np.ndarray:
 
 __all__ = [
     "ARCFACE_TEMPLATE_112",
+    "ARCFACE_TEMPLATE_128",
+    "TEMPLATES",
     "align_face",
+    "arcface_128_template",
     "arcface_template",
     "estimate_norm",
     "five_points_from_68",
     "invert_affine",
+    "resolve_template",
 ]

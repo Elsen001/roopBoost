@@ -14,6 +14,7 @@ from PIL import Image
 
 from scripts.flame_identity import (
     CameraMatcher,
+    CameraProfile,
     CrossFrameRefiner,
     FlowEstimator,
     GazeLock,
@@ -26,6 +27,7 @@ from scripts.flame_identity import (
     blink_score,
     blink_scores,
     collapse_laplacian,
+    cover_changed_region,
     derive_forehead_points,
     estimate_flow,
     estimate_light,
@@ -110,6 +112,35 @@ def test_sharpness_and_noise_respond_to_degradation():
     noisy = np.clip(flat.astype(np.float32) + grain, 0, 255).astype(np.uint8)
     sigma = estimate_noise_sigma(noisy, mask=np.full((160, 160), 255, np.uint8))
     assert sigma == pytest.approx(10.0, abs=2.5)
+
+
+def test_camera_matcher_skips_motion_blur_when_the_swap_is_already_softer():
+    """Regression: a spurious motion estimate smeared an already-soft swap.
+
+    ``estimate_motion_blur`` can read glasses/hair edges as an 11 px motion
+    trail on a perfectly sharp target.  Motion blur is a degradation, so it must
+    only be applied when the source is sharper than the reference.
+    """
+    reference = scene(5)
+    source = cv2.GaussianBlur(reference, (0, 0), 2.0)
+    points = make_face()
+    mask = mask_from_points(points, source.shape[:2], feather=0.0)
+    profile = CameraProfile(
+        sharpness=estimate_sharpness(reference, mask=mask),
+        noise_sigma=0.0,
+        motion_angle=0.0,
+        motion_length=12.0,
+        motion_strength=1.5,
+        contrast=40.0,
+    )
+    before = estimate_sharpness(source, mask=mask)
+
+    output = CameraMatcher(grain=False)(
+        source, reference=reference, mask_points=points, profile=profile
+    )
+
+    after = estimate_sharpness(output, mask=mask)
+    assert after >= before * 0.98
 
 
 def test_motion_blur_direction_and_strength_are_recovered():
@@ -418,6 +449,32 @@ def test_pyramid_blend_helper_builds_a_mask():
 
     assert output.shape == foreground.shape
     assert np.array_equal(output[0:4, 0:4], background[0:4, 0:4])
+
+
+def test_cover_changed_region_keeps_the_swap_outside_the_landmark_hull():
+    """Regression: a hull-only multiband mask reverted the outer swap to target.
+
+    The swapper repaints jaw / cheeks / forehead, which lie outside the
+    eye-nose-mouth hull.  The mask must follow the pixels that actually changed,
+    otherwise ``multiband_blend`` copies the target face back over them.
+    """
+    background = np.full((240, 240, 3), 20, dtype=np.uint8)
+    foreground = background.copy()
+    cv2.circle(foreground, (120, 120), 70, (210, 170, 150), -1)
+
+    hull = mask_from_points(
+        make_face(center=(120.0, 120.0), scale=22.0), (240, 240), feather=0.0
+    )
+    far = (120, 172)  # inside the repainted disc, outside the small hull
+    assert hull[far] == 0
+    assert not np.array_equal(foreground[far], background[far])
+
+    mask = cover_changed_region(foreground, background, base_mask=hull)
+    assert mask[far] == 255
+
+    blended = multiband_blend(foreground, background, mask, levels=4)
+    assert np.abs(blended[far].astype(int) - foreground[far].astype(int)).max() <= 8
+    np.testing.assert_array_equal(blended[5:10, 5:10], background[5:10, 5:10])
 
 
 # --------------------------------------------------------------------------- #

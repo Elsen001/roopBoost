@@ -107,6 +107,55 @@ def _mask_float(mask: np.ndarray, shape: Sequence[int]) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 # public blending
 # --------------------------------------------------------------------------- #
+def cover_changed_region(
+    foreground: np.ndarray,
+    background: np.ndarray,
+    *,
+    base_mask: Optional[np.ndarray] = None,
+    threshold: int = 6,
+    grow: float = 0.02,
+) -> np.ndarray:
+    """Mask that covers every pixel the foreground actually changed.
+
+    A landmark hull only covers the eyes/nose/mouth region.  A swapper repaints
+    the whole face -- jaw, cheeks, forehead -- so feeding a hull to
+    :func:`multiband_blend` makes the background (the *target* face) win over
+    the outer swap and the identity silently reverts.  Union the hull with the
+    pixels that really differ, then close small holes and feather outwards.
+    """
+    fg = np.asarray(foreground)
+    bg = np.asarray(background)
+    if fg.shape != bg.shape:
+        raise ValueError(
+            f"foreground and background differ in size: {fg.shape} vs {bg.shape}"
+        )
+    diff = cv2.absdiff(fg, bg)
+    if diff.ndim == 3:
+        diff = diff.max(axis=2)
+    changed = np.where(diff > int(threshold), 255, 0).astype(np.uint8)
+
+    if base_mask is None:
+        mask = changed
+    else:
+        base = np.asarray(base_mask)
+        if base.ndim == 3:
+            base = base[:, :, 0]
+        if base.shape[:2] != changed.shape[:2]:
+            raise ValueError("base_mask must match the image size")
+        mask = np.maximum(base.astype(np.uint8), changed)
+
+    if int(changed.max()) == 0:
+        return mask
+
+    ys, xs = np.nonzero(changed)
+    span = float(max(int(xs.max()) - int(xs.min()), int(ys.max()) - int(ys.min()), 1))
+    radius = max(2, min(int(round(float(grow) * span)), 24))
+    kernel = np.ones((2 * radius + 1,) * 2, dtype=np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    mask = cv2.dilate(mask, kernel)
+    return cv2.GaussianBlur(mask, (0, 0), max(1.0, radius / 2.0))
+
+
 def multiband_blend(
     foreground: np.ndarray,
     background: np.ndarray,

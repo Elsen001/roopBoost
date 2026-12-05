@@ -28,6 +28,7 @@ import numpy as np
 
 from .align import (
     align_face,
+    arcface_128_template,
     arcface_template,
     five_points_from_68,
     invert_affine,
@@ -135,6 +136,9 @@ class HyperSwap256:
     source_input: str = "embedding"  # "embedding" | "image"
     input_names: Mapping[str, str] = field(default_factory=dict)
     output_name: Optional[str] = None
+    #: Canonical crop the model expects.  FaceFusion's HyperSwap checkpoints use
+    #: ``arcface_128``; using the 112 template misaligns the crop.
+    alignment_template: str = "arcface_128"
     paste_back: bool = True
     mask_scale: float = 1.65
     blend_strength: float = 1.0
@@ -148,6 +152,11 @@ class HyperSwap256:
             raise ValueError("input_layout must be 'auto', 'nchw' or 'nhwc'")
         if self.source_input not in ("embedding", "image"):
             raise ValueError("source_input must be 'embedding' or 'image'")
+        if self.alignment_template not in ("arcface_128", "facefusion", "arcface_112"):
+            raise ValueError(
+                "alignment_template must be 'arcface_128', 'facefusion' or "
+                "'arcface_112'"
+            )
         if not 0.0 <= self.blend_strength <= 1.0:
             raise ValueError("blend_strength must be in [0, 1]")
         if self.model_path is not None:
@@ -358,10 +367,17 @@ class HyperSwap256:
             outputs = session.run(None, feeds)
         return self._postprocess(outputs[0])
 
+    def _alignment_points(self, size: Optional[int] = None) -> np.ndarray:
+        """Template points for the crop / mask in *aligned* pixel space."""
+        resolved = int(self.input_size if size is None else size)
+        if self.alignment_template in ("arcface_128", "facefusion"):
+            return arcface_128_template(resolved)
+        return arcface_template(resolved)
+
     def _aligned_mask(self) -> np.ndarray:
         size = int(self.input_size)
         mask = np.zeros((size, size), dtype=np.uint8)
-        template = arcface_template(size)
+        template = self._alignment_points(size)
         centre = template.mean(axis=0)
         polygon = centre + (template - centre) * float(self.mask_scale)
         cv2.fillConvexPoly(mask, np.round(polygon).astype(np.int32), 255)
@@ -424,7 +440,10 @@ class HyperSwap256:
         target_kps = _five_points(target_face)
         embedding = _embedding(source_face)
         crop, matrix = align_face(
-            base, kps=target_kps, size=int(self.input_size)
+            base,
+            kps=target_kps,
+            size=int(self.input_size),
+            template=self.alignment_template,
         )
 
         source_crop = None
@@ -433,7 +452,10 @@ class HyperSwap256:
                 raise ValueError("source_input='image' needs source_image")
             source_rgb = _as_u8_rgb(source_image)
             source_crop, _ = align_face(
-                source_rgb, kps=_five_points(source_face), size=int(self.input_size)
+                source_rgb,
+                kps=_five_points(source_face),
+                size=int(self.input_size),
+                template=self.alignment_template,
             )
 
         swapped_crop = self.run_crop(

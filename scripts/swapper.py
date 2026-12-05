@@ -9,8 +9,6 @@ import cv2
 import numpy as np
 from PIL import Image
 
-import insightface
-import onnxruntime
 from scripts.cimage import convert_to_sd
 
 from scripts.roop_logging import logger
@@ -35,6 +33,8 @@ def getFaceSwapModel(model_path: str):
     global FS_MODEL
     global CURRENT_FS_MODEL_PATH
     if CURRENT_FS_MODEL_PATH is None or CURRENT_FS_MODEL_PATH != model_path:
+        import insightface
+
         CURRENT_FS_MODEL_PATH = model_path
         FS_MODEL = insightface.model_zoo.get_model(model_path, providers=providers)
 
@@ -44,6 +44,8 @@ def getFaceSwapModel(model_path: str):
 def _get_face_analyser():
     global FACE_ANALYSER
     if FACE_ANALYSER is None:
+        import insightface
+
         FACE_ANALYSER = insightface.app.FaceAnalysis(
             name="buffalo_l", providers=providers
         )
@@ -269,9 +271,15 @@ def _apply_seam_blend(
     Blending per face would let the second face's ``background`` overwrite the
     first swap, so this pass is done once with a union mask.
     """
-    from scripts.flame_identity.blending import multiband_blend
+    from scripts.flame_identity.blending import cover_changed_region, multiband_blend
 
     mask = _union_face_mask(target_faces, result_bgr.shape, feather=feather)
+    # The landmark hull is smaller than the region the swapper repainted; without
+    # the actually-changed pixels the background (target face) wins over the
+    # outer swap and the identity reverts.  See cover_changed_region().
+    mask = cover_changed_region(
+        result_bgr, original_bgr, base_mask=mask, threshold=6, grow=0.02
+    )
     if int(mask.max()) == 0:
         return result_bgr
 

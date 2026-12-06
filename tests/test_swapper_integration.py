@@ -97,3 +97,35 @@ def test_seam_blend_keeps_the_repainted_region_outside_the_landmark_hull(
     assert far.astype(int).sum() > 300, far  # skin tone, not the 20,20,20 target
     # Unchanged background stays bit-exact.
     np.testing.assert_array_equal(output[2:6, 2:6], np.full((4, 4, 3), 20))
+
+
+def test_identity_transfer_score_compares_the_swapped_face_with_both_inputs(
+    monkeypatch,
+):
+    """The no-op guard needs to know whose identity the result carries."""
+    import scripts.swapper as swapper_module
+
+    def make_face(vector):
+        return SimpleNamespace(normed_embedding=np.asarray(vector, dtype=np.float32))
+
+    source = make_face([1.0, 0.0, 0.0])
+    target = make_face([0.0, 1.0, 0.0])
+    swapped = make_face([0.9, 0.1, 0.0])
+    faces = iter([swapped, target])
+    monkeypatch.setattr(
+        swapper_module, "get_face_single", lambda *args, **kwargs: next(faces)
+    )
+    monkeypatch.setattr(
+        swapper_module,
+        "_face_detection_array",
+        lambda image: np.zeros((4, 4, 3), dtype=np.uint8),
+    )
+
+    score = swapper_module.identity_transfer_score(
+        source, Image.new("RGB", (4, 4)), Image.new("RGB", (4, 4))
+    )
+
+    assert score is not None
+    cos_source, cos_target = score
+    assert cos_source >= 0.89
+    assert abs(cos_target) < 0.2

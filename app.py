@@ -31,6 +31,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+import functools
+
 import gradio as gr
 
 ROOT = Path(__file__).resolve().parent
@@ -180,6 +182,70 @@ try:  # optional: only the diffusion refiners need torch
 except Exception:  # pragma: no cover - CPU-only Space
     TORCH_STAGES = False
     DEVICE = "cpu"
+
+# ---------------------------------------------------------------------------
+# ZeroGPU: HF-in "zero-a10g" aparatı GPU-nu yalnız @spaces.GPU funksiyası
+# daxilində verir. Bu sarğı həmin dekoratoru tətbiq edir, GPU-nu aktivləşdirir
+# və iş bitəndə torch modellərini yaddaşdan azad edir (növbəti çağırışda
+# yenidən GPU-ya yüklənsin). Adi GPU-da (t4-small) heç nə dəyişmir.
+try:  # pragma: no cover - yalnız HF Space-də mövcuddur
+    import spaces as _spaces
+
+except Exception:  # pragma: no cover
+    _spaces = None
+
+
+def _activate_device() -> str:
+    global DEVICE
+    if TORCH_STAGES and torch.cuda.is_available():
+        DEVICE = "cuda"
+    else:
+        DEVICE = "cpu"
+    return DEVICE
+
+
+def _release_torch_models() -> None:
+    """GPU konteksti bitdikdə ağır modelləri burax.
+
+    ZeroGPU çağırışdan sonra GPU yaddaşını geri alır; saxlanılan CUDA
+    tensorları etibarsız olur. Ona görə növbəti çağırışda təzədən yüklənir.
+    """
+    global sdxl_refiner, iclight_refiner
+    if not (TORCH_STAGES and torch.cuda.is_available()):
+        return
+    sdxl_refiner = None
+    iclight_refiner = None
+    try:
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
+    except Exception:  # pragma: no cover
+        pass
+
+
+def gpu_call(duration: int = 120):
+    """Handler-i GPU kontekstində işlədir (ZeroGPU varsa)."""
+
+    def decorator(fn):
+        def body(*args, **kwargs):
+            _activate_device()
+            return fn(*args, **kwargs)
+
+        wrapped = (
+            _spaces.GPU(duration=duration)(body) if _spaces is not None else body
+        )
+
+        @functools.wraps(fn)
+        def inner(*args, **kwargs):
+            try:
+                return wrapped(*args, **kwargs)
+            finally:
+                _release_torch_models()
+
+        return inner
+
+    return decorator
 
 
 # ---------------------------------------------------------------------------
@@ -474,6 +540,7 @@ def prepare_source_face(source, additional_sources, adaface_check=False):
 # ---------------------------------------------------------------------------
 # Image swap
 # ---------------------------------------------------------------------------
+@gpu_call(duration=120)
 def swap(
     model_name,
     source,
@@ -554,6 +621,7 @@ def swap(
 # ---------------------------------------------------------------------------
 # Video swap
 # ---------------------------------------------------------------------------
+@gpu_call(duration=120)
 def swap_video(
     model_name,
     source,

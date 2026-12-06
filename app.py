@@ -31,7 +31,13 @@ import tempfile
 import threading
 from pathlib import Path
 
-import functools
+# ZeroGPU: bu modul ``torch.cuda``-nı patch edir, ona görə torch/diffusers-dən
+# ƏVVƏL import olunmalıdır (əks halda "CUDA has been initialized before
+# importing the spaces package" xətası çıxır).
+try:  # pragma: no cover - yalnız HF Space-də mövcuddur
+    import spaces as _spaces
+except Exception:  # pragma: no cover - lokal işə salma
+    _spaces = None
 
 import gradio as gr
 
@@ -184,68 +190,14 @@ except Exception:  # pragma: no cover - CPU-only Space
     DEVICE = "cpu"
 
 # ---------------------------------------------------------------------------
-# ZeroGPU: HF-in "zero-a10g" aparatı GPU-nu yalnız @spaces.GPU funksiyası
-# daxilində verir. Bu sarğı həmin dekoratoru tətbiq edir, GPU-nu aktivləşdirir
-# və iş bitəndə torch modellərini yaddaşdan azad edir (növbəti çağırışda
-# yenidən GPU-ya yüklənsin). Adi GPU-da (t4-small) heç nə dəyişmir.
-try:  # pragma: no cover - yalnız HF Space-də mövcuddur
-    import spaces as _spaces
-
-except Exception:  # pragma: no cover
-    _spaces = None
-
-
-def _activate_device() -> str:
-    global DEVICE
-    if TORCH_STAGES and torch.cuda.is_available():
-        DEVICE = "cuda"
-    else:
-        DEVICE = "cpu"
-    return DEVICE
-
-
-def _release_torch_models() -> None:
-    """GPU konteksti bitdikdə ağır modelləri burax.
-
-    ZeroGPU çağırışdan sonra GPU yaddaşını geri alır; saxlanılan CUDA
-    tensorları etibarsız olur. Ona görə növbəti çağırışda təzədən yüklənir.
-    """
-    global sdxl_refiner, iclight_refiner
-    if not (TORCH_STAGES and torch.cuda.is_available()):
-        return
-    sdxl_refiner = None
-    iclight_refiner = None
-    try:
-        import gc
-
-        gc.collect()
-        torch.cuda.empty_cache()
-    except Exception:  # pragma: no cover
-        pass
-
-
+# ZeroGPU: HF-in "zero-a10g" aparatı GPU-nu yalnız @spaces.GPU ilə işarələnmiş
+# funksiya daxilində verir. Dekorator mütləq Gradio-nun qeydiyyata aldığı
+# handler-in üstündə olmalıdır (ZeroGPU yoxlaması yalnız həmin funksiyalara
+# baxır). Adi GPU-da (t4-small) və lokalda dekorator heç nə etmir.
 def gpu_call(duration: int = 120):
-    """Handler-i GPU kontekstində işlədir (ZeroGPU varsa)."""
-
-    def decorator(fn):
-        def body(*args, **kwargs):
-            _activate_device()
-            return fn(*args, **kwargs)
-
-        wrapped = (
-            _spaces.GPU(duration=duration)(body) if _spaces is not None else body
-        )
-
-        @functools.wraps(fn)
-        def inner(*args, **kwargs):
-            try:
-                return wrapped(*args, **kwargs)
-            finally:
-                _release_torch_models()
-
-        return inner
-
-    return decorator
+    if _spaces is None:
+        return lambda fn: fn
+    return _spaces.GPU(duration=duration)
 
 
 # ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@ python_version: "3.11"
 suggested_hardware: t4-small
 pinned: false
 license: agpl-3.0
-short_description: Face swap with HyperSwap, BiSeNet occlusion and FLAME geometry
+short_description: Face swap with HyperSwap, BiSeNet masking and FLAME mesh
 ---
 
 # RoopBoost — Hugging Face Space

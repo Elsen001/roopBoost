@@ -50,6 +50,67 @@ os.environ.setdefault("HF_HOME", str(MODEL_ROOT / "hf_cache"))
 os.environ.setdefault("USE_HUB_KERNELS", "0")
 os.environ.setdefault("INSIGHTFACE_HOME", str(MODEL_ROOT / "insightface"))
 
+
+
+def _ensure_scripts_package() -> Path:
+    """``scripts/`` paketinin mövcudluğunu təmin et.
+
+    Hugging Face Space repo-sunda bəzən yalnız ``app.py`` olur (``scripts/``
+    qovluğu unudulur) və import ``ModuleNotFoundError`` verir. Bu halda
+    skriptlər GitHub-dakı ``hf-space`` budağından bir dəfə endirilib müvəqqəti
+    qovluğa açılır. ``ROOP_SCRIPTS_URL`` ilə başqa mənbə də göstərmək olar.
+    """
+    import sys
+    import tarfile
+    import urllib.request
+
+    local = ROOT / "scripts" / "swapper.py"
+    if local.is_file():
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        return ROOT
+
+    target = Path(tempfile.gettempdir()) / "roopboost-src"
+    if (target / "scripts" / "swapper.py").is_file():
+        sys.path.insert(0, str(target))
+        return target
+
+    url = os.environ.get(
+        "ROOP_SCRIPTS_URL",
+        "https://codeload.github.com/Elsen001/roopBoost/tar.gz/refs/heads/hf-space",
+    )
+    print(f"[roopboost] scripts/ tapılmadı — endirilir: {url}", flush=True)
+    target.mkdir(parents=True, exist_ok=True)
+    archive_path = target / "source.tar.gz"
+    with urllib.request.urlopen(url, timeout=300) as response, open(
+        archive_path, "wb"
+    ) as handle:
+        while True:
+            chunk = response.read(1 << 20)
+            if not chunk:
+                break
+            handle.write(chunk)
+    with tarfile.open(archive_path, mode="r:gz") as archive:
+        members = []
+        for member in archive.getmembers():
+            if ".." in Path(member.name).parts:
+                continue
+            if "/scripts" in member.name:
+                members.append(member)
+        archive.extractall(target, members=members)
+    archive_path.unlink(missing_ok=True)
+
+    for candidate in sorted(target.iterdir()):
+        if (candidate / "scripts" / "swapper.py").is_file():
+            sys.path.insert(0, str(candidate))
+            return candidate
+    raise RuntimeError(
+        "scripts/ paketi endirilə bilmədi; ROOP_SCRIPTS_URL dəyişənini yoxlayın"
+    )
+
+
+_ensure_scripts_package()
+
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402

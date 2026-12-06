@@ -63,7 +63,9 @@ def flame_landmarks_2d(
         raise ValueError(f"expected 68 3D landmarks, got {points.shape}")
     centred = points - points.mean(axis=0)
     rotated = centred @ _rotation_matrix(yaw, pitch, roll).T
-    return rotated[:, :2]
+    # FLAME metrikası Y-oxunu yuxarı sayır, şəkil koordinatları isə aşağı;
+    # çevirməsək similarity hizalanması heç vaxt oturmayacaq (residual ~190px).
+    return rotated[:, :2] * np.array([1.0, -1.0])
 
 
 def plan_retarget_from_flame(

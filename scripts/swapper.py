@@ -13,7 +13,25 @@ from scripts.cimage import convert_to_sd
 
 from scripts.roop_logging import logger
 
-providers = ["CPUExecutionProvider"]
+def _detect_providers() -> Tuple[List[str], int]:
+    """Use the GPU when the installed ONNX Runtime actually offers it.
+
+    The old hardcoded CPU list plus ``ctx_id=0`` meant the pipeline asked for
+    CUDA on machines that only ship the CPU build (and still ran on CPU on
+    machines that do have a GPU).  Detect once, at import time.
+    """
+    try:
+        import onnxruntime
+
+        available = onnxruntime.get_available_providers()
+    except Exception:  # pragma: no cover - onnxruntime is optional here
+        available = []
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], 0
+    return ["CPUExecutionProvider"], -1
+
+
+providers, FACE_CTX_ID = _detect_providers()
 
 
 @dataclass
@@ -46,8 +64,12 @@ def _get_face_analyser():
     if FACE_ANALYSER is None:
         import insightface
 
+        # insightface does not read ``INSIGHTFACE_HOME`` itself; hand it over as
+        # the download root so the detector models sit next to the other models
+        # (persistent storage on the Space) instead of ``~/.insightface``.
+        root = os.environ.get("INSIGHTFACE_HOME") or "~/.insightface"
         FACE_ANALYSER = insightface.app.FaceAnalysis(
-            name="buffalo_l", providers=providers
+            name="buffalo_l", root=root, providers=providers
         )
     return FACE_ANALYSER
 
@@ -82,19 +104,163 @@ def upscale_image(image: Image, upscale_options: UpscaleOptions):
     return result_image
 
 
+# --------------------------------------------------------------------------- #
+# Üz aşkarlanması — o cümlədən çətin bucaqlar (profil, baş yana əyik)
+# --------------------------------------------------------------------------- #
+# Detektor frontal üzlərə köklənib; profil üzdə sıfır nəticə qaytarır.
+# Aşağıdakı addımlar şəkli əvvəl aynalayır, sonra kiçik bucaqlarla fırladır və
+# tapılan üzü orijinal koordinatlara geri çevirir.  Bu, «üzü çətin bucaqlarda
+# tapmaq» üçün ən ucuz və ən etibarlı yoldur: əlavə model endirilmir.
+_HARD_ANGLE_STEPS = (25, -25, 40, -40, 55, -55, 75, -75)
+
+
+def _detect_faces(img_data: np.ndarray, det_size=(640, 640)):
+    face_analyser = _get_face_analyser()
+    face_analyser.prepare(ctx_id=FACE_CTX_ID, det_size=det_size)
+    return face_analyser.get(img_data)
+
+
+def _face_by_index(faces, face_index: int):
+    try:
+        return sorted(faces, key=lambda x: x.bbox[0])[face_index]
+    except IndexError:
+        return None
+
+
+def _rotate_with_matrix(img_data: np.ndarray, angle: float):
+    height, width = img_data.shape[:2]
+    center = (width / 2.0, height / 2.0)
+    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+    cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
+    new_width = int(round(height * sin + width * cos))
+    new_height = int(round(height * cos + width * sin))
+    matrix[0, 2] += new_width / 2.0 - center[0]
+    matrix[1, 2] += new_height / 2.0 - center[1]
+    rotated = cv2.warpAffine(
+        img_data,
+        matrix,
+        (new_width, new_height),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return rotated, matrix
+
+
+def _clone_face(face):
+    """``insightface`` Face obyektinin dayaz kopyası.
+
+    ``copy.copy`` işləmir: Face ``__setstate__``-i olmayan dict törəməsidir.
+    """
+    try:
+        return type(face)(**dict(face))
+    except Exception:  # pragma: no cover - dict olmayan üz obyektləri
+        return face
+
+
+def _map_face(face, transform, *, mirrored_width=None, note=None):
+    """Üzü (bbox, kps) verilmiş afin çevirmə ilə geri qaytar.
+
+    Aynalama zamanı insightface-in 5 nöqtəsi də sol-sağ dəyişir
+    (``[sol göz, sağ göz, burun, sol ağız, sağ ağız]``), ona görə sıra
+    düzəldilir — əks halda swap üzü aynalanmış şəkildə yapışdırır.
+    106/68 nöqtəli əlavə modellər köhnə koordinatda qalmasın deyə silinir;
+    onları FAN ``kps``-dən yenidən hesablayır.
+    """
+    mapped = _clone_face(face)
+
+    bbox = np.asarray(face.bbox, dtype=np.float64).reshape(-1)
+    corners = np.array(
+        [
+            [bbox[0], bbox[1]],
+            [bbox[2], bbox[1]],
+            [bbox[2], bbox[3]],
+            [bbox[0], bbox[3]],
+        ],
+        dtype=np.float64,
+    )
+    corners = _apply_transform(corners, transform, mirrored_width)
+    mapped.bbox = np.array(
+        [
+            corners[:, 0].min(),
+            corners[:, 1].min(),
+            corners[:, 0].max(),
+            corners[:, 1].max(),
+        ],
+        dtype=np.float32,
+    )
+
+    kps = getattr(face, "kps", None)
+    if kps is not None:
+        points = np.asarray(kps, dtype=np.float64).reshape(-1, 2)
+        if mirrored_width is not None and points.shape[0] == 5:
+            points = points[[1, 0, 2, 4, 3]]
+        mapped.kps = _apply_transform(points, transform, mirrored_width).astype(
+            np.float32
+        )
+
+    for name in ("landmark_2d_106", "landmark_3d_68"):
+        if isinstance(mapped, dict):
+            mapped.pop(name, None)
+        elif hasattr(mapped, name):
+            setattr(mapped, name, None)
+
+    if note is not None:
+        try:
+            setattr(mapped, "_roopboost_detection", note)
+        except Exception:  # pragma: no cover - exotic face objects
+            pass
+    return mapped
+
+
+def _apply_transform(points: np.ndarray, transform, mirrored_width=None):
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if transform is not None:
+        return cv2.transform(
+            points.reshape(-1, 1, 2), transform
+        ).reshape(-1, 2)
+    if mirrored_width is not None:
+        mirrored = points.copy()
+        mirrored[:, 0] = (mirrored_width - 1) - mirrored[:, 0]
+        return mirrored
+    return points
+
+
+def _get_face_hard_angle(img_data: np.ndarray, face_index=0, det_size=(640, 640)):
+    """Profil / əyik baş üçün ehtiyat aşkarlama zənciri."""
+    height, width = img_data.shape[:2]
+    if min(height, width) < 64:
+        return None
+
+    flipped = cv2.flip(img_data, 1)
+    face = _face_by_index(_detect_faces(flipped, det_size), face_index)
+    if face is not None:
+        return _map_face(
+            face, None, mirrored_width=width, note="mirrored"
+        )
+
+    for angle in _HARD_ANGLE_STEPS:
+        rotated, matrix = _rotate_with_matrix(img_data, float(angle))
+        face = _face_by_index(_detect_faces(rotated, det_size), face_index)
+        if face is None:
+            continue
+        inverse = cv2.invertAffineTransform(matrix)
+        return _map_face(face, inverse, note=f"rotated {angle:+.0f}°")
+    return None
+
+
 def get_face_single(img_data: np.ndarray, face_index=0, det_size=(640, 640)):
     face_analyser = _get_face_analyser()
-    face_analyser.prepare(ctx_id=0, det_size=det_size)
-    face = face_analyser.get(img_data)
+    face_analyser.prepare(ctx_id=FACE_CTX_ID, det_size=det_size)
+    faces = face_analyser.get(img_data)
 
-    if len(face) == 0 and det_size[0] > 320 and det_size[1] > 320:
+    if len(faces) == 0 and det_size[0] > 320 and det_size[1] > 320:
         det_size_half = (det_size[0] // 2, det_size[1] // 2)
         return get_face_single(img_data, face_index=face_index, det_size=det_size_half)
 
-    try:
-        return sorted(face, key=lambda x: x.bbox[0])[face_index]
-    except IndexError:
-        return None
+    if len(faces) == 0:
+        return _get_face_hard_angle(img_data, face_index=face_index, det_size=det_size)
+
+    return _face_by_index(faces, face_index)
 
 
 @dataclass

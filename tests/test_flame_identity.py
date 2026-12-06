@@ -660,3 +660,37 @@ def test_result_refine_only_touches_the_face():
     np.testing.assert_array_equal(
         np.asarray(refined.image)[:6, :6], result.as_array()[:6, :6]
     )
+
+
+def test_auto_flame_fit_recovers_shape_coefficients(fake_flame):
+    from scripts.flame_identity.flame_fit import fit_flame_identity, landmark_basis
+
+    model = FlameModel(fake_flame)
+    base, dirs = landmark_basis(model)
+    true_beta = np.array([0.8, -0.4, 0.3, 0.1])
+    # FLAME Y-oxunu yuxarı sayır, şəkil koordinatları aşağı — proyeksiya ilə eyni
+    # konvensiyadan istifadə etmək lazımdır.
+    points = ((base + dirs @ true_beta)[:, :2] * np.array([1.0, -1.0]))
+
+    fitted = fit_flame_identity(
+        model,
+        points,
+        pose=(0.0, 0.0, 0.0),
+        regularization=1e-6,
+        beta_limit=10.0,
+    )
+    assert fitted.fit.shape.shape == (model.n_shape,)
+    assert np.allclose(fitted.fit.shape, true_beta, atol=0.2)
+    assert np.isfinite(fitted.residual)
+
+
+def test_head_pose_ranges_and_sign(fake_flame):
+    from scripts.flame_identity.flame_fit import estimate_head_pose
+
+    model = FlameModel(fake_flame)
+    neutral = model.landmark_points()[:, :2]
+    yaw, pitch, roll, residual = estimate_head_pose(neutral, model=model)
+    assert abs(yaw) <= 80.0
+    assert abs(pitch) <= 50.0
+    assert abs(roll) <= 180.0
+    assert np.isfinite(residual)

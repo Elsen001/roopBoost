@@ -260,7 +260,7 @@ class DiffusionRefiner:
 class SDXLTurboRefiner(DiffusionRefiner):
     """Low-denoise SDXL-Turbo pass tuned for face crops.
 
-    ``strength=0.18`` and ``steps=4`` are the useful range for a 512px face
+    ``strength=0.18`` and ``steps=6`` are the useful range for a 512px face
     crop: enough to rebuild pores and micro-contrast, low enough that identity
     and expression are not repainted.  The pipeline is injected exactly like
     :class:`DiffusionRefiner`; :meth:`from_pretrained` is a convenience for the
@@ -274,7 +274,11 @@ class SDXLTurboRefiner(DiffusionRefiner):
     negative_prompt: str = (
         "blurry, plastic, smooth, cartoon, painting, deformed mouth, bad teeth"
     )
-    steps: int = 4
+    # diffusers img2img real denoise addımlarını int(steps * strength) kimi
+    # hesablayır.  4 addım * 0.18 = 0 addım demək idi: boru xətti boş timesteps
+    # ilə işləyir, VAE decode isə "cannot reshape tensor of 0 elements into
+    # shape [0, -1, 1, 512]" xətası verirdi.  6 * 0.18 = 1 təmiz addım.
+    steps: int = 6
     strength: float = 0.18
     guidance: float = 0.0
 
@@ -283,6 +287,12 @@ class SDXLTurboRefiner(DiffusionRefiner):
         if not 0.0 < self.strength <= 0.35:
             raise ValueError(
                 "SDXLTurboRefiner strength should stay in (0, 0.35] to protect identity"
+            )
+        if self.steps * self.strength < 1.0:
+            raise ValueError(
+                "SDXLTurboRefiner needs steps * strength >= 1, otherwise the "
+                "img2img pipeline runs zero denoise steps and its VAE decode "
+                "fails with an empty latents tensor"
             )
 
     @classmethod

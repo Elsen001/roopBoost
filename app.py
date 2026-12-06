@@ -127,6 +127,7 @@ from scripts.swapper import (  # noqa: E402
     _face_detection_array,
     _fuse_source_faces,
     get_face_single,
+    identity_transfer_score,
     swap_face,
 )
 
@@ -563,11 +564,32 @@ def swap(
     if result.path is None:
         raise gr.Error("Şəkil emal edilə bilmədi.")
 
-    try:
-        with Image.open(result.path) as output:
-            return output.copy()
-    finally:
-        os.unlink(result.path)
+    with Image.open(result.path) as output:
+        swapped = output.copy()
+    os.unlink(result.path)
+
+    # Səssiz "heç nə dəyişmədi" halını izah et: 256 modelləri istifadəsiz
+    # mənbə embedding-ində hədəf üzü olduğu kimi qaytarır.
+    score = identity_transfer_score(source_face, swapped, target)
+    print(
+        "[swap-check] identity=" + (str(score) if score else "n/a")
+        + f" sdxl={bool(sdxl)} iclight={bool(iclight)} adaface={bool(adaface)}"
+        + f" occlusion={bool(occlusion)} flame={bool(flame_geometry)}",
+        flush=True,
+    )
+    if score is not None:
+        cos_source, cos_target = score
+        if cos_source < 0.35 and cos_target - cos_source > 0.15:
+            raise gr.Error(
+                "Nəticə hədəf şəkildəki üzdən fərqlənmədi (mənbə üzü ilə "
+                f"oxşarlıq {cos_source:.2f}, hədəf üzü ilə {cos_target:.2f}). "
+                "Səbəb adətən profil bucaqlı mənbə şəklidir: 90° profildə üzün "
+                "identiklik vektoru zəif oxunur və model hədəf üzü olduğu kimi "
+                "qaytarır. Frontal (kameraya baxan) mənbə şəkli yükləyin və ya "
+                "«Əlavə mənbə baxışları» bölməsinə bir frontal şəkil əlavə edin."
+            )
+
+    return swapped
 
 
 # ---------------------------------------------------------------------------

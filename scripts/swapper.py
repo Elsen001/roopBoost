@@ -461,6 +461,38 @@ def _apply_seam_blend(
     )
 
 
+def identity_transfer_score(
+    source_face: Any,
+    result_img: Image.Image,
+    target_img: Image.Image,
+    face_index: int = 0,
+):
+    """Measure how much of the *source* identity survived the swap.
+
+    Returns ``(cos_source, cos_target)`` -- cosine similarity between the swapped
+    face embedding and the two input identities -- or ``None`` when no face can
+    be measured.  The 256 swappers fall back to the target face when the source
+    embedding is unusable (a near-profile source photo is the usual reason), so
+    callers can explain that instead of returning an unchanged image.
+    """
+    if source_face is None:
+        return None
+    source_embedding = getattr(source_face, "normed_embedding", None)
+    if source_embedding is None:
+        return None
+    result_face = get_face_single(_face_detection_array(result_img), face_index)
+    target_face = get_face_single(_face_detection_array(target_img), face_index)
+    if result_face is None or target_face is None:
+        return None
+    swapped = np.asarray(result_face.normed_embedding, dtype=np.float32)
+    source_vector = np.asarray(source_embedding, dtype=np.float32)
+    target_vector = np.asarray(target_face.normed_embedding, dtype=np.float32)
+    return (
+        float(swapped @ source_vector),
+        float(swapped @ target_vector),
+    )
+
+
 def swap_face(
     source_img: Image.Image,
     target_img: Image.Image,

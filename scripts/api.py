@@ -59,7 +59,7 @@ def roop_api(_: gr.Blocks, app: FastAPI):
         up_options = UpscaleOptions(scale=scale, upscale_visibility=upscale_visibility,face_restorer=get_face_restorer(face_restorer),restorer_visibility=restorer_visibility)
         use_model = get_full_model(model)
         if use_model is None:
-            Exception("Model not found")
+            raise Exception("Model not found")
 
         parser = None
         if face_parser_model:

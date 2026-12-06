@@ -13,7 +13,25 @@ from scripts.cimage import convert_to_sd
 
 from scripts.roop_logging import logger
 
-providers = ["CPUExecutionProvider"]
+def _detect_providers() -> Tuple[List[str], int]:
+    """Use the GPU when the installed ONNX Runtime actually offers it.
+
+    The old hardcoded CPU list plus ``ctx_id=0`` meant the pipeline asked for
+    CUDA on machines that only ship the CPU build (and still ran on CPU on
+    machines that do have a GPU).  Detect once, at import time.
+    """
+    try:
+        import onnxruntime
+
+        available = onnxruntime.get_available_providers()
+    except Exception:  # pragma: no cover - onnxruntime is optional here
+        available = []
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], 0
+    return ["CPUExecutionProvider"], -1
+
+
+providers, FACE_CTX_ID = _detect_providers()
 
 
 @dataclass
@@ -84,7 +102,7 @@ def upscale_image(image: Image, upscale_options: UpscaleOptions):
 
 def get_face_single(img_data: np.ndarray, face_index=0, det_size=(640, 640)):
     face_analyser = _get_face_analyser()
-    face_analyser.prepare(ctx_id=0, det_size=det_size)
+    face_analyser.prepare(ctx_id=FACE_CTX_ID, det_size=det_size)
     face = face_analyser.get(img_data)
 
     if len(face) == 0 and det_size[0] > 320 and det_size[1] > 320:

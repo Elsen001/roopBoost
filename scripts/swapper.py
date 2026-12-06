@@ -64,8 +64,12 @@ def _get_face_analyser():
     if FACE_ANALYSER is None:
         import insightface
 
+        # insightface does not read ``INSIGHTFACE_HOME`` itself; hand it over as
+        # the download root so the detector models sit next to the other models
+        # (persistent storage on the Space) instead of ``~/.insightface``.
+        root = os.environ.get("INSIGHTFACE_HOME") or "~/.insightface"
         FACE_ANALYSER = insightface.app.FaceAnalysis(
-            name="buffalo_l", providers=providers
+            name="buffalo_l", root=root, providers=providers
         )
     return FACE_ANALYSER
 

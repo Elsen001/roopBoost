@@ -62,6 +62,43 @@ def _to_tensor(images: Sequence[Any], device: Any, dtype: Any):
     return tensor.permute(0, 3, 1, 2).to(device=device, dtype=dtype)
 
 
+
+# --------------------------------------------------------------------------- #
+# Yaddaşa qənaət edən safetensors oxuyucusu
+# --------------------------------------------------------------------------- #
+_SAFETENSORS_NUMPY = {
+    "F16": np.float16,
+    "F32": np.float32,
+    "F64": np.float64,
+    "BF16": np.uint16,  # bit-üzündən bfloat16 kimi şərh olunur
+    "I64": np.int64,
+    "I32": np.int32,
+    "U8": np.uint8,
+}
+
+
+def safetensors_index(path: str | Path):
+    """``(header, data_offset)`` qaytar — tensor məlumatı oxunmur."""
+    import json
+    import struct
+
+    with open(path, "rb") as handle:
+        header_length = struct.unpack("<Q", handle.read(8))[0]
+        header = json.loads(handle.read(header_length))
+    header.pop("__metadata__", None)
+    return header, 8 + header_length
+
+
+def read_safetensors_tensor(path: str | Path, offset: int, header, key: str) -> np.ndarray:
+    """Tək tensoru fayldan oxu (mmap yoxdur — yaddaş bir tensor qədərdir)."""
+    info = header[key]
+    dtype = _SAFETENSORS_NUMPY[info["dtype"]]
+    start, end = info["data_offsets"]
+    count = (end - start) // np.dtype(dtype).itemsize
+    array = np.fromfile(str(path), dtype=dtype, count=count, offset=offset + start)
+    return array.reshape(info["shape"])
+
+
 @dataclass
 class ICLightPipeline:
     """Minimal diffusers pipeline implementing the IC-Light concat condition."""
@@ -88,10 +125,14 @@ class ICLightPipeline:
         iclight_weights: Optional[str | Path] = None,
         cache_dir: Optional[str | Path] = None,
         device: str = "cuda",
-        torch_dtype: str = "float16",
+        torch_dtype: Optional[str] = None,
         variant: Optional[str] = "fp16",
         local_files_only: bool = False,
     ) -> "ICLightPipeline":
+        from .torch_utils import disable_hub_kernels, resolve_torch_dtype
+
+        disable_hub_kernels()
+
         import torch
         from diffusers import (
             AutoencoderKL,
@@ -101,7 +142,6 @@ class ICLightPipeline:
             UNet2DConditionModel,
         )
         from diffusers.models.attention_processor import AttnProcessor2_0
-        from safetensors.torch import load_file
         from transformers import CLIPTextModel, CLIPTokenizer
 
         if iclight_weights is None:
@@ -110,11 +150,15 @@ class ICLightPipeline:
         if not weights_path.is_file():
             raise FileNotFoundError(f"IC-Light weights not found: {weights_path}")
 
-        dtype = getattr(torch, torch_dtype)
+        dtype = resolve_torch_dtype(device, torch_dtype)
+        if dtype == torch.float32:
+            # fp16 faylları yoxdur deyilsə, fp32 ağırlıqlar yüklənir.
+            variant = None
         load_kwargs = {
             "revision": base_revision,
             "cache_dir": str(cache_dir) if cache_dir else None,
             "local_files_only": local_files_only,
+            "low_cpu_mem_usage": True,
         }
 
         tokenizer = CLIPTokenizer.from_pretrained(
@@ -124,6 +168,9 @@ class ICLightPipeline:
             base_model,
             subfolder="text_encoder",
             torch_dtype=dtype,
+            # 16-bit yükləmə: fp32 fayl 492 MB-dır və kiçik CPU-larda yaddaşı
+            # partladır, fp16 fayl isə 246 MB-dır.
+            **({"variant": variant} if variant else {}),
             **load_kwargs,
         )
         vae = AutoencoderKL.from_pretrained(
@@ -160,16 +207,28 @@ class ICLightPipeline:
             widened.bias.data = conv.bias.data.clone()
             unet.conv_in = widened
 
-        offset = load_file(str(weights_path))
+        # Ağırlıqları yerində toplayırıq: əvvəlki versiya bütün UNet-in iki
+        # əlavə nüsxəsini yaradırdı, mmap variantı isə 4 GB maşınlarda OOM
+        # verirdi.  Hər tensor ayrıca oxunur, yəni pik yaddaş ~1 tensor.
+        header, data_offset = safetensors_index(weights_path)
         origin = unet.state_dict()
-        missing = [key for key in origin if key not in offset]
+        missing = [key for key in origin if key not in header]
         if missing:
             raise ValueError(
                 "IC-Light weights do not match the SD1.5 UNet; missing keys: "
                 + ", ".join(missing[:5])
             )
-        merged = {key: origin[key] + offset[key] for key in origin}
-        unet.load_state_dict(merged, strict=True)
+        with torch.no_grad():
+            for key, target in origin.items():
+                block = read_safetensors_tensor(
+                    weights_path, data_offset, header, key
+                )
+                if block.dtype == np.uint16:  # bfloat16 bit-üzü
+                    value = torch.from_numpy(block).view(torch.bfloat16)
+                else:
+                    value = torch.from_numpy(block)
+                target.add_(value.to(dtype=target.dtype))
+                del value, block
         unet.to(device=device, dtype=dtype)
         unet.eval()
         unet.set_attn_processor(AttnProcessor2_0())
@@ -256,9 +315,10 @@ class ICLightPipeline:
             self.size,
         )
 
-        concat_conds = torch.cat(
-            [self._encode([foreground]), self._encode([reference])], dim=1
-        )
+        # iclight_sd15_fc yalnız **foreground** latentini şərt kimi gözləyir:
+        # UNet-in conv_in-i 8 kanaldır (4 səs-küylü + 4 şərt).  Əvvəlki versiya
+        # foreground + reference-u birləşdirib 12 kanal verirdi və UNet partlayırdı.
+        concat_conds = self._encode([foreground])
         generator = None
         if seed is not None:
             generator = torch.Generator(device=self.device).manual_seed(int(seed))
@@ -272,7 +332,7 @@ class ICLightPipeline:
             negative_prompt=(
                 self.negative_prompt if negative_prompt is None else negative_prompt
             ),
-            image=reference,
+            image=foreground,
             strength=strength,
             num_inference_steps=effective_steps,
             guidance_scale=float(guidance_scale),

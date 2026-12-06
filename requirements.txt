@@ -11,10 +11,12 @@ onnxruntime==1.19.2
 insightface==0.7.3
 cython
 
-# Optional diffusion stages (SDXL-Turbo, IC-Light). Uncomment on a GPU Space:
-# torch==2.4.0
-# torchvision==0.19.0
-# diffusers==0.30.3
-# transformers==4.38.0
-# accelerate>=0.33,<1.0
-# safetensors
+# Diffusion stages (SDXL-Turbo, IC-Light).  Bu versiyalar lokada sınaqdan
+# keçirilib: torch 2.15 + diffusers 0.43 + transformers 5.26 bir yerdə işləyir.
+# GPU (t4-small) tövsiyə olunur; CPU-da fp32 ilə işləyir, lakin yavaşdır.
+torch>=2.6
+torchvision
+diffusers==0.43.0
+transformers==5.26.0
+accelerate
+safetensors

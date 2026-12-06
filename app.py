@@ -10,8 +10,12 @@ Models are downloaded on first use (lazily) into ``ROOP_MODEL_ROOT``:
 * ``/data/roopboost-models`` when the Space has persistent storage,
 * ``./models`` otherwise.
 
-The torch-based stages (SDXL-Turbo, IC-Light) only light up when ``torch`` and
-``diffusers`` are installed; see README.md.
+The torch-based stages (SDXL-Turbo, IC-Light) run when ``torch`` and
+``diffusers`` are installed -- ``requirements.txt`` pins them.
+
+Çətin bucaqlar: ``scripts.swapper.get_face_single`` profil üzləri aynalama və
+fırlatma ilə tapır, FLAME mesh-i isə həmin üzün baş bucağı ilə proyeksiya
+olunur (``scripts.flame_identity.flame_fit``).
 
 Run locally::
 
@@ -42,6 +46,8 @@ else:
     MODEL_ROOT = ROOT / "models"
 MODEL_ROOT.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("HF_HOME", str(MODEL_ROOT / "hf_cache"))
+# transformers 5.x "kernels" paketini tələb edir; bu dəyişən həmin yolu bağlayır.
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 os.environ.setdefault("INSIGHTFACE_HOME", str(MODEL_ROOT / "insightface"))
 
 import cv2  # noqa: E402
@@ -230,6 +236,37 @@ def get_face_parser():
         return face_parser
 
 
+def apply_flame_geometry(rgb, points68, fit_path=None, strength=0.35):
+    """Hədəf üzünü FLAME mesh-inə görə düzəlt (həndəsə + baş bucağı).
+
+    ``fit_path`` verilməzsə β əmsalları və baş bucağı şəkildən avtomatik
+    hesablanır — istifadəçinin əvvəlcədən fit faylı hazırlaması lazım deyil.
+    """
+    from scripts.flame_identity.flame import FlameFit
+    from scripts.flame_identity.flame_fit import estimate_head_pose, fit_flame_identity
+    from scripts.flame_identity.flame_warp import retarget_image_to_flame
+
+    model = get_flame_model()
+    if fit_path:
+        fit = FlameFit.from_file(fit_path)
+        yaw, pitch, roll, _ = estimate_head_pose(points68, model=model)
+    else:
+        fitted = fit_flame_identity(model, points68)
+        fit = fitted.fit
+        yaw, pitch, roll = fitted.yaw, fitted.pitch, fitted.roll
+    warped, _ = retarget_image_to_flame(
+        rgb,
+        points68,
+        model,
+        fit,
+        strength=float(strength),
+        yaw=float(yaw),
+        pitch=float(pitch),
+        roll=float(roll),
+    )
+    return warped
+
+
 def get_flame_model():
     global flame_model
     with model_load_lock:
@@ -402,26 +439,24 @@ def swap(
     if source is None or target is None:
         raise gr.Error("Hər iki şəkli yükləyin.")
 
-    if flame_geometry and flame_fit is not None:
-        from scripts.flame_identity.flame import FlameFit
-        from scripts.flame_identity.flame_warp import retarget_image_to_flame
-
-        fit_path = getattr(flame_fit, "name", flame_fit)
-        fit = FlameFit.from_file(fit_path)
+    if flame_geometry:
         target_face = get_face_single(
             _face_detection_array(target), int(face_index)
         )
         if target_face is None:
             raise gr.Error("FLAME həndəsəsi üçün hədəf üz tapılmadı.")
         target_points = get_landmark_provider().predict(target_face.kps)
-        warped_rgb, _ = retarget_image_to_flame(
-            np.asarray(target.convert("RGB")),
-            target_points,
-            get_flame_model(),
-            fit,
-            strength=float(geometry_strength),
+        fit_path = (
+            None if flame_fit is None else getattr(flame_fit, "name", flame_fit)
         )
-        target = Image.fromarray(warped_rgb)
+        target = Image.fromarray(
+            apply_flame_geometry(
+                np.asarray(target.convert("RGB")),
+                target_points,
+                fit_path,
+                float(geometry_strength),
+            )
+        )
 
     additional_sources = extra_views(source_2, source_3, source_4)
     source_face = prepare_source_face(source, additional_sources, adaface)
@@ -520,15 +555,14 @@ def swap_video(
         swapper = get_hyperswap(model_name)
         landmark_provider = get_landmark_provider()
         parser = get_face_parser() if occlusion else None
-        flame = None
-        fit = None
-        if flame_geometry and flame_fit is not None:
-            from scripts.flame_identity.flame import FlameFit
-            from scripts.flame_identity.flame_warp import retarget_image_to_flame
-
-            fit_path = getattr(flame_fit, "name", flame_fit)
-            fit = FlameFit.from_file(fit_path)
-            flame = get_flame_model()
+        fit_path = None
+        if flame_geometry:
+            fit_path = (
+                None
+                if flame_fit is None
+                else getattr(flame_fit, "name", flame_fit)
+            )
+            get_flame_model()
 
         with tempfile.TemporaryDirectory() as work_dir:
             silent_video = os.path.join(work_dir, "silent.mp4")
@@ -546,18 +580,17 @@ def swap_video(
                     ok, frame = capture.read()
                     if not ok:
                         break
-                    if fit is not None:
+                    if flame_geometry:
                         target_face = get_face_single(frame, int(face_index))
                         if target_face is not None:
                             target_points = landmark_provider.predict(
                                 target_face.kps
                             )
-                            warped_rgb, _ = retarget_image_to_flame(
+                            warped_rgb = apply_flame_geometry(
                                 cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
                                 target_points,
-                                flame,
-                                fit,
-                                strength=float(geometry_strength),
+                                fit_path,
+                                float(geometry_strength),
                             )
                             frame = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2BGR)
                     frame_image = Image.fromarray(
@@ -651,9 +684,9 @@ def build_demo():
             "# RoopBoost\n"
             "Yalnız istifadəsinə icazəniz olan şəxslərdən istifadə edin. "
             f"Video limiti: {MAX_VIDEO_SECONDS} saniyə. "
-            "HyperSwap, FAN, AdaFace, BiSeNet və FLAME çəkiləri ilk istifadədə "
-            "endirilir. Modellər yalnız ilk istifadədə yükləndiyi üçün ilk "
-            "əməliyyat daha uzun çəkə bilər."
+                            "HyperSwap, FAN, AdaFace, BiSeNet, FLAME, IC-Light və SDXL-Turbo "
+            "çəkiləri ilk istifadədə endirilir. Modellər yalnız ilk istifadədə "
+            "yükləndiyi üçün ilk əməliyyat daha uzun çəkə bilər."
         )
         if not TORCH_STAGES:
             gr.Markdown(
@@ -698,7 +731,10 @@ def build_demo():
                 occlusion = gr.Checkbox(
                     label="BiSeNet: saç / eynək / papaq oklüziyasını qoru"
                 )
-        with gr.Accordion("FLAME həndəsə (isteğe bağlı)", open=False):
+        with gr.Accordion(
+            "FLAME həndəsə (isteğe bağlı) — çətin bucaqlar üçün 3D mesh",
+            open=False,
+        ):
             with gr.Row():
                 flame_geometry = gr.Checkbox(
                     label="FLAME fit ilə hədəf həndəsəsini uyğunlaşdır"
@@ -711,7 +747,10 @@ def build_demo():
                     label="Həndəsə gücü",
                 )
             flame_fit = gr.File(
-                label="FLAME fit (.npz / .json)",
+                label=(
+                    "FLAME fit (.npz / .json) — boş buraxsanız β və baş bucağı "
+                    "şəkildən avtomatik hesablanır"
+                ),
                 file_types=[".npz", ".json"],
             )
         consent = gr.Checkbox(

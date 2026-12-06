@@ -291,22 +291,24 @@ class SDXLTurboRefiner(DiffusionRefiner):
         model_id: str = "stabilityai/sdxl-turbo",
         *,
         device: str = "cuda",
-        torch_dtype: Any = "float16",
+        torch_dtype: Any = None,
         revision: Optional[str] = None,
         cache_dir: Optional[Union[str, Path]] = None,
         **kwargs: Any,
     ) -> "SDXLTurboRefiner":
         """Load an SDXL-Turbo img2img pipeline lazily (torch/diffusers needed)."""
+        from .torch_utils import disable_hub_kernels, resolve_torch_dtype
+
+        disable_hub_kernels()
+
         import torch
         from diffusers import AutoPipelineForImage2Image
 
-        dtype = (
-            getattr(torch, torch_dtype)
-            if isinstance(torch_dtype, str)
-            else torch_dtype
-        )
-        load_kwargs: dict = {"torch_dtype": dtype}
-        if dtype == torch.float16:
+        dtype = resolve_torch_dtype(device, torch_dtype)
+        load_kwargs: dict = {"torch_dtype": dtype, "low_cpu_mem_usage": True}
+        if dtype != torch.float32:
+            # 16-bit ağırlıq faylları yaddaşın yarısını tutur; CPU-da belə
+            # yükləyib bfloat16-ya keçirmək fp32 yükləməkdən qat-qat yüngüldür.
             load_kwargs["variant"] = "fp16"
         if revision is not None:
             load_kwargs["revision"] = revision

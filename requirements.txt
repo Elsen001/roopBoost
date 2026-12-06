@@ -1,0 +1,20 @@
+# Hugging Face Space (Gradio SDK) dependencies.
+# Python 3.11 is set in README.md -> python_version.
+
+gradio==6.33.0
+numpy==1.26.4
+pillow>=10.2.0
+scipy==1.13.1
+opencv-python==4.10.0.84
+onnx==1.16.1
+onnxruntime==1.19.2
+insightface==0.7.3
+cython
+
+# Optional diffusion stages (SDXL-Turbo, IC-Light). Uncomment on a GPU Space:
+# torch==2.4.0
+# torchvision==0.19.0
+# diffusers==0.30.3
+# transformers==4.38.0
+# accelerate>=0.33,<1.0
+# safetensors

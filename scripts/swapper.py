@@ -1,0 +1,480 @@
+import copy
+import math
+import os
+import tempfile
+from dataclasses import dataclass
+from typing import Any, List, Optional, Sequence, Union, Dict, Set, Tuple
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from scripts.cimage import convert_to_sd
+
+from scripts.roop_logging import logger
+
+def _detect_providers() -> Tuple[List[str], int]:
+    """Use the GPU when the installed ONNX Runtime actually offers it.
+
+    The old hardcoded CPU list plus ``ctx_id=0`` meant the pipeline asked for
+    CUDA on machines that only ship the CPU build (and still ran on CPU on
+    machines that do have a GPU).  Detect once, at import time.
+    """
+    try:
+        import onnxruntime
+
+        available = onnxruntime.get_available_providers()
+    except Exception:  # pragma: no cover - onnxruntime is optional here
+        available = []
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], 0
+    return ["CPUExecutionProvider"], -1
+
+
+providers, FACE_CTX_ID = _detect_providers()
+
+
+@dataclass
+class UpscaleOptions:
+    scale: int = 1
+    upscaler: Any = None
+    upscale_visibility: float = 0.5
+    face_restorer: Any = None
+    restorer_visibility: float = 0.5
+
+FS_MODEL = None
+CURRENT_FS_MODEL_PATH = None
+FACE_ANALYSER = None
+
+
+def getFaceSwapModel(model_path: str):
+    global FS_MODEL
+    global CURRENT_FS_MODEL_PATH
+    if CURRENT_FS_MODEL_PATH is None or CURRENT_FS_MODEL_PATH != model_path:
+        import insightface
+
+        CURRENT_FS_MODEL_PATH = model_path
+        FS_MODEL = insightface.model_zoo.get_model(model_path, providers=providers)
+
+    return FS_MODEL
+
+
+def _get_face_analyser():
+    global FACE_ANALYSER
+    if FACE_ANALYSER is None:
+        import insightface
+
+        FACE_ANALYSER = insightface.app.FaceAnalysis(
+            name="buffalo_l", providers=providers
+        )
+    return FACE_ANALYSER
+
+
+def upscale_image(image: Image, upscale_options: UpscaleOptions):
+    result_image = image
+    if upscale_options.upscaler is not None and upscale_options.upscaler.name != "None":
+        original_image = result_image.copy()
+        logger.info(
+            "Upscale with %s scale = %s",
+            upscale_options.upscaler.name,
+            upscale_options.scale,
+        )
+        result_image = upscale_options.upscaler.scaler.upscale(
+            image, upscale_options.scale, upscale_options.upscaler.data_path
+        )
+        if upscale_options.scale == 1:
+            result_image = Image.blend(
+                original_image, result_image, upscale_options.upscale_visibility
+            )
+
+    if upscale_options.face_restorer is not None:
+        original_image = result_image.copy()
+        logger.info("Restore face with %s", upscale_options.face_restorer.name())
+        numpy_image = np.array(result_image)
+        numpy_image = upscale_options.face_restorer.restore(numpy_image)
+        restored_image = Image.fromarray(numpy_image)
+        result_image = Image.blend(
+            original_image, restored_image, upscale_options.restorer_visibility
+        )
+
+    return result_image
+
+
+def get_face_single(img_data: np.ndarray, face_index=0, det_size=(640, 640)):
+    face_analyser = _get_face_analyser()
+    face_analyser.prepare(ctx_id=FACE_CTX_ID, det_size=det_size)
+    face = face_analyser.get(img_data)
+
+    if len(face) == 0 and det_size[0] > 320 and det_size[1] > 320:
+        det_size_half = (det_size[0] // 2, det_size[1] // 2)
+        return get_face_single(img_data, face_index=face_index, det_size=det_size_half)
+
+    try:
+        return sorted(face, key=lambda x: x.bbox[0])[face_index]
+    except IndexError:
+        return None
+
+
+@dataclass
+class ImageResult:
+    path: Union[str, None] = None
+    similarity: Union[Dict[int, float], None] = None  # face, 0..1
+
+    def image(self) -> Union[Image.Image, None]:
+        if self.path:
+            return Image.open(self.path)
+        return None
+
+
+def _as_pil_image(image: Any) -> Image.Image:
+    """Accept PIL, numpy arrays and base64/data-URL strings."""
+    if isinstance(image, Image.Image):
+        return image
+    if isinstance(image, str):
+        import base64, io
+
+        if "base64," in image:
+            image = image.split("base64,")[-1]
+        return Image.open(io.BytesIO(base64.b64decode(image)))
+    return Image.fromarray(np.asarray(image))
+
+
+def _face_detection_array(image: Image.Image) -> np.ndarray:
+    return cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+
+def _fuse_source_faces(source_faces: Sequence[Any]) -> Any:
+    """Attach the average ArcFace embedding to the first source face.
+
+    inswapper only reads ``source_face.normed_embedding``; the rest of the source
+    face object is irrelevant.  Averaging 2-4 views therefore needs no model
+    surgery at all.
+    """
+    from scripts.flame_identity.identity_fusion import fuse_embeddings
+
+    embeddings = []
+    for face in source_faces:
+        embedding = getattr(face, "normed_embedding", None)
+        if embedding is None:
+            embedding = getattr(face, "embedding", None)
+        if embedding is not None:
+            embeddings.append(embedding)
+
+    base = source_faces[0]
+    if len(embeddings) < 2:
+        return base
+
+    fused = fuse_embeddings(embeddings)
+    vector = fused.embedding.astype(np.float32)
+    for attribute in ("normed_embedding", "embedding"):
+        try:
+            setattr(base, attribute, vector)
+        except Exception:
+            try:
+                base[attribute] = vector
+            except Exception:
+                logger.warning("Could not attach fused embedding to source face")
+    return base
+
+
+def _face_points(face: Any) -> np.ndarray:
+    """Best available landmark set for a detected insightface face."""
+    for attribute in ("landmark_3d_68", "landmark_2d_68"):
+        points = getattr(face, attribute, None)
+        if points is not None:
+            array = np.asarray(points, dtype=np.float64)
+            if array.ndim == 2 and array.shape[0] >= 3 and array.shape[1] >= 2:
+                return array[:, :2]
+
+    points = getattr(face, "_roopboost_landmark_68", None)
+    if points is None and hasattr(face, "get"):
+        points = face.get("_roopboost_landmark_68")
+    if points is not None:
+        array = np.asarray(points, dtype=np.float64)
+        if array.shape == (68, 2):
+            return array
+
+    points = getattr(face, "landmark_2d_106", None)
+    if points is not None:
+        array = np.asarray(points, dtype=np.float64)
+        if array.ndim == 2 and array.shape[0] >= 3 and array.shape[1] >= 2:
+            return array[:, :2]
+
+    keypoints = getattr(face, "kps", None)
+    if keypoints is not None:
+        array = np.asarray(keypoints, dtype=np.float64)
+        if array.ndim == 2 and array.shape[1] >= 2:
+            return array[:, :2]
+
+    bbox = np.asarray(face.bbox, dtype=np.float64)
+    return np.array(
+        [
+            [bbox[0], bbox[1]],
+            [bbox[2], bbox[1]],
+            [bbox[2], bbox[3]],
+            [bbox[0], bbox[3]],
+        ]
+    )
+
+
+def _refiner_sequence(refiner: Any) -> List[Any]:
+    """Normalise ``refiner`` (single, list or tuple) into a flat list."""
+    if refiner is None:
+        return []
+    if isinstance(refiner, (list, tuple)):
+        return [item for item in refiner if item is not None]
+    return [refiner]
+
+
+def _apply_face_refiner(
+    result_bgr: np.ndarray,
+    original_bgr: np.ndarray,
+    target_faces: Sequence[Any],
+    refiner: Any,
+) -> np.ndarray:
+    refiners = _refiner_sequence(refiner)
+    if not refiners:
+        return result_bgr
+
+    original_rgb = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
+    result = result_bgr
+    for face in target_faces:
+        points = _face_points(face)
+        for item in refiners:
+            if getattr(item, "requires_68", False) and points.shape[0] != 68:
+                logger.warning(
+                    "%s needs 68 iBUG landmarks, detector returned %d; skipping",
+                    type(item).__name__,
+                    points.shape[0],
+                )
+                continue
+            rgb = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
+            try:
+                refined = item(rgb, mask_points=points, reference=original_rgb)
+            except TypeError:
+                # Simpler refiners may not accept a reference frame.
+                refined = item(rgb, mask_points=points)
+            result = cv2.cvtColor(
+                np.clip(np.asarray(refined), 0, 255).astype(np.uint8),
+                cv2.COLOR_RGB2BGR,
+            )
+    return result
+
+
+def _union_face_mask(
+    target_faces: Sequence[Any], shape: Sequence[int], feather: float = 0.08
+) -> np.ndarray:
+    """Union of every face mask, so one whole-frame blend keeps all swaps."""
+    from scripts.flame_identity.harmonize import mask_from_points
+
+    mask = np.zeros(tuple(shape[:2]), dtype=np.uint8)
+    for face in target_faces:
+        points = _face_points(face)
+        if points.shape[0] < 3:
+            continue
+        part = mask_from_points(points, shape, feather=feather)
+        mask = np.maximum(mask, part)
+    return mask
+
+
+def _apply_seam_blend(
+    result_bgr: np.ndarray,
+    original_bgr: np.ndarray,
+    target_faces: Sequence[Any],
+    blender: Any,
+    feather: float = 0.08,
+) -> np.ndarray:
+    """Run one multiband / compositing pass over the union of all faces.
+
+    Blending per face would let the second face's ``background`` overwrite the
+    first swap, so this pass is done once with a union mask.
+    """
+    from scripts.flame_identity.blending import cover_changed_region, multiband_blend
+
+    mask = _union_face_mask(target_faces, result_bgr.shape, feather=feather)
+    # The landmark hull is smaller than the region the swapper repainted; without
+    # the actually-changed pixels the background (target face) wins over the
+    # outer swap and the identity reverts.  See cover_changed_region().
+    mask = cover_changed_region(
+        result_bgr, original_bgr, base_mask=mask, threshold=6, grow=0.02
+    )
+    if int(mask.max()) == 0:
+        return result_bgr
+
+    foreground = cv2.cvtColor(result_bgr, cv2.COLOR_BGR2RGB)
+    background = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
+    try:
+        blended = blender(foreground, reference=background, mask=mask)
+    except TypeError:
+        blended = multiband_blend(foreground, background, mask)
+    return cv2.cvtColor(
+        np.clip(np.asarray(blended), 0, 255).astype(np.uint8),
+        cv2.COLOR_RGB2BGR,
+    )
+
+
+def swap_face(
+    source_img: Image.Image,
+    target_img: Image.Image,
+    model: Union[str, None] = None,
+    faces_index: Set[int] = {0},
+    upscale_options: Union[UpscaleOptions, None] = None,
+    *,
+    source_images: Optional[Sequence[Image.Image]] = None,
+    face_parser: Any = None,
+    refiner: Any = None,
+    seam_blender: Any = None,
+    include_lips: bool = True,
+    include_neck: bool = False,
+    swapper: Any = None,
+    source_face: Any = None,
+    preserve_mouth: bool = True,
+    mouth_strength: float = 1.0,
+    lip_color: float = 0.0,
+    landmark_provider: Any = None,
+) -> ImageResult:
+    """Swap faces, optionally fusing several source views and protecting occluders.
+
+    ``source_images`` adds 2-4 extra views of the *same* person; their ArcFace
+    embeddings are averaged before the swap.  ``face_parser`` is an
+    ``OnnxFaceParser`` (or any ``parse(rgb) -> labels`` object): once the swap
+    is done, hair / glasses / hats are copied back from the target frame.
+    ``refiner`` is a ``Refiner`` or a *list* of them (e.g.
+    ``[CameraMatcher(), SphericalHarmonicsRelighter(), GazeLock()]``) and runs
+    per face in the given order, before the parser composite.  ``seam_blender``
+    is an optional whole-frame compositor (``PyramidBlender`` or
+    ``multiband_blend``-compatible callable) applied once to the union of all
+    faces, after the refiners and before the parser.
+
+    ``swapper`` replaces the insightface model with any object exposing
+    ``swap(image_bgr, source_face, target_face)`` -- e.g.
+    :class:`scripts.flame_identity.hyperswap.HyperSwap256`.  ``preserve_mouth``
+    (default on) restores the target's inner mouth / teeth onto the swap and
+    ``lip_color`` optionally matches the target lip tone; both are model-free
+    and work even when no face parser is installed.
+    """
+    result_image = target_img
+    converted = convert_to_sd(target_img)
+    scale, fn = converted[0], converted[1]
+    if (model is not None or swapper is not None) and not scale:
+        # ``source_img`` may itself be a list; keep the old single-image API.
+        if isinstance(source_img, (list, tuple)):
+            if source_images is None:
+                source_images = list(source_img[1:])
+            source_img = source_img[0]
+
+        source_views = [_as_pil_image(source_img)]
+        source_views.extend(_as_pil_image(item) for item in (source_images or []))
+
+        if source_face is None:
+            source_faces = []
+            for view in source_views:
+                face = get_face_single(_face_detection_array(view), face_index=0)
+                if face is not None:
+                    source_faces.append(face)
+            if source_faces:
+                source_face = (
+                    _fuse_source_faces(source_faces)
+                    if len(source_faces) > 1
+                    else source_faces[0]
+                )
+
+        if source_face is not None:
+            target_bgr = cv2.cvtColor(np.array(target_img), cv2.COLOR_RGB2BGR)
+            result = target_bgr
+            model_path = (
+                os.path.join(os.path.abspath(os.path.dirname(__file__)), model)
+                if model is not None
+                else None
+            )
+            face_swapper = (
+                None if swapper is not None else getFaceSwapModel(model_path)
+            )
+
+            if model_path is not None:
+                try:
+                    from scripts.flame_identity.refine import describe_swapper_model
+
+                    model_info = describe_swapper_model(model_path)
+                    if model_info.get("is_low_resolution") and refiner is None:
+                        logger.info(
+                            "Swapper input is %s px; a 256/512 model or a "
+                            "FaceCropRefiner will add pore-level detail.",
+                            model_info.get("input_size"),
+                        )
+                except Exception:
+                    pass
+
+            target_faces = []
+            for face_num in faces_index:
+                target_face = get_face_single(target_bgr, face_index=face_num)
+                if target_face is not None:
+                    if landmark_provider is not None:
+                        keypoints = getattr(target_face, "kps", None)
+                        if keypoints is None and hasattr(target_face, "get"):
+                            keypoints = target_face.get("kps")
+                        points68 = landmark_provider.predict(keypoints)
+                        if isinstance(target_face, dict):
+                            target_face["_roopboost_landmark_68"] = points68
+                        else:
+                            setattr(
+                                target_face, "_roopboost_landmark_68", points68
+                            )
+                    target_faces.append(target_face)
+                    if swapper is not None:
+                        result = swapper.swap(result, source_face, target_face)
+                    else:
+                        result = face_swapper.get(result, target_face, source_face)
+                else:
+                    logger.info(f"No target face found for {face_num}")
+
+            if refiner is not None and target_faces:
+                result = _apply_face_refiner(
+                    result, target_bgr, target_faces, refiner
+                )
+
+            if seam_blender is not None and target_faces:
+                result = _apply_seam_blend(
+                    result, target_bgr, target_faces, seam_blender
+                )
+
+            if face_parser is not None:
+                from scripts.flame_identity.parsing import composite_with_parsing
+
+                original_rgb = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2RGB)
+                swapped_rgb = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
+                parsed = composite_with_parsing(
+                    swapped_rgb,
+                    original_rgb,
+                    face_parser,
+                    include_lips=include_lips,
+                    include_neck=include_neck,
+                    protect_mouth=True,
+                )
+                result = cv2.cvtColor(parsed.image, cv2.COLOR_RGB2BGR)
+
+            if preserve_mouth and target_faces:
+                # Run last: seam blending and the parser pass may both touch the
+                # mouth, and the target's inner mouth must win in every case.
+                from scripts.flame_identity.mouth import lock_mouth
+
+                for face in target_faces:
+                    points = _face_points(face)
+                    if points.shape[0] != 68:
+                        continue
+                    result = lock_mouth(
+                        result,
+                        target_bgr,
+                        points,
+                        strength=mouth_strength,
+                        lip_color=lip_color,
+                        color_order="bgr",
+                    )
+
+            result_image = Image.fromarray(cv2.cvtColor(result, cv2.COLOR_BGR2RGB))
+            if upscale_options is not None:
+                result_image = upscale_image(result_image, upscale_options)
+        else:
+            logger.info("No source face found")
+    result_image.save(fn.name)
+    return ImageResult(path=fn.name)

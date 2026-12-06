@@ -1,5 +1,8 @@
 # Hugging Face Space (Gradio SDK) dependencies.
-# Python 3.11 is set in README.md -> python_version.
+# Python versiyası README.md -> python_version ilə 3.11 kimi göstərilir,
+# amma HF Gradio SDK hələ 3.10 işlədir. Ona görə versiyalar çevik
+# (flexible) verilib: 3.10-da py3.10-uyğun, 3.11-də daha yeni versiyalar
+# avtomatik seçilir.
 
 gradio==6.33.0
 numpy==1.26.4
@@ -11,12 +14,13 @@ onnxruntime==1.19.2
 insightface==0.7.3
 cython
 
-# Diffusion stages (SDXL-Turbo, IC-Light).  Bu versiyalar lokada sınaqdan
-# keçirilib: torch 2.15 + diffusers 0.43 + transformers 5.26 bir yerdə işləyir.
-# GPU (t4-small) tövsiyə olunur; CPU-da fp32 ilə işləyir, lakin yavaşdır.
-torch>=2.6
+# Diffusion stages (SDXL-Turbo, IC-Light).
+# CPU-da fp32, GPU-da fp16 avtomatik seçilir (ROOP_TORCH_DTYPE ilə əl ilə).
+# GPU (t4-small) tövsiyə olunur. torch üst sərhədi qoyulmayıb ki, HF-in
+# öz torch<=2.13.0 məhdudiyyəti ilə toqquşmasın.
+torch>=2.0
 torchvision
-diffusers==0.43.0
-transformers==5.26.0
+diffusers>=0.30
+transformers>=4.38
 accelerate
 safetensors

@@ -374,11 +374,46 @@ def _refiner_sequence(refiner: Any) -> List[Any]:
     return [refiner]
 
 
+def _source_embedding(source_face: Any) -> Optional[np.ndarray]:
+    """Normalised ArcFace embedding of the source face, if it has one."""
+    embedding = getattr(source_face, "normed_embedding", None)
+    if embedding is None:
+        return None
+    vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vector))
+    if norm <= 0.0:
+        return None
+    return vector / norm
+
+
+def _face_identity_cosine(
+    image_bgr: np.ndarray,
+    embedding: Optional[np.ndarray],
+    face_index: int = 0,
+) -> Optional[float]:
+    """Cosine similarity between the largest face in ``image_bgr`` and ``embedding``."""
+    if embedding is None:
+        return None
+    image = Image.fromarray(cv2.cvtColor(np.asarray(image_bgr), cv2.COLOR_BGR2RGB))
+    face = get_face_single(_face_detection_array(image), int(face_index))
+    if face is None:
+        return None
+    vector = np.asarray(face.normed_embedding, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vector))
+    if norm <= 0.0:
+        return None
+    return float((vector / norm) @ embedding)
+
+
 def _apply_face_refiner(
     result_bgr: np.ndarray,
     original_bgr: np.ndarray,
     target_faces: Sequence[Any],
     refiner: Any,
+    *,
+    identity_guard: Optional[np.ndarray] = None,
+    guard_floor: float = 0.25,
+    guard_drop: float = 0.20,
 ) -> np.ndarray:
     refiners = _refiner_sequence(refiner)
     if not refiners:
@@ -386,6 +421,12 @@ def _apply_face_refiner(
 
     original_rgb = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
     result = result_bgr
+    guard = None
+    if identity_guard is not None:
+        guard = np.asarray(identity_guard, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(guard))
+        guard = guard / norm if norm > 0.0 else None
+    current_score = _face_identity_cosine(result, guard) if guard is not None else None
     for face in target_faces:
         points = _face_points(face)
         for item in refiners:
@@ -402,10 +443,43 @@ def _apply_face_refiner(
             except TypeError:
                 # Simpler refiners may not accept a reference frame.
                 refined = item(rgb, mask_points=points)
-            result = cv2.cvtColor(
+            candidate = cv2.cvtColor(
                 np.clip(np.asarray(refined), 0, 255).astype(np.uint8),
                 cv2.COLOR_RGB2BGR,
             )
+            if guard is not None:
+                score = _face_identity_cosine(candidate, guard)
+                if (
+                    score is not None
+                    and current_score is not None
+                    and score < guard_floor
+                    and score < current_score - guard_drop
+                ):
+                    # A repaint/relight stage reverted the face to the target's
+                    # identity: keep the previous frame instead of losing the
+                    # swap, and say which stage did it.
+                    logger.warning(
+                        "%s reverted the swapped identity (cos_source %.2f -> "
+                        "%.2f); keeping the pre-refiner face",
+                        type(item).__name__,
+                        current_score,
+                        score,
+                    )
+                    print(
+                        f"[refiner-guard] skipped {type(item).__name__} "
+                        f"cos_source {current_score:.2f} -> {score:.2f}",
+                        flush=True,
+                    )
+                    continue
+                print(
+                    f"[refiner] {type(item).__name__} cos_source "
+                    f"{current_score if current_score is None else round(current_score, 3)}"
+                    f" -> {score if score is None else round(score, 3)}",
+                    flush=True,
+                )
+                if score is not None:
+                    current_score = score
+            result = candidate
     return result
 
 
@@ -610,13 +684,39 @@ def swap_face(
 
             if refiner is not None and target_faces:
                 result = _apply_face_refiner(
-                    result, target_bgr, target_faces, refiner
+                    result,
+                    target_bgr,
+                    target_faces,
+                    refiner,
+                    identity_guard=_source_embedding(source_face),
                 )
 
             if seam_blender is not None and target_faces:
-                result = _apply_seam_blend(
+                blended = _apply_seam_blend(
                     result, target_bgr, target_faces, seam_blender
                 )
+                guard = _source_embedding(source_face)
+                before = _face_identity_cosine(result, guard)
+                after = _face_identity_cosine(blended, guard)
+                if (
+                    before is not None
+                    and after is not None
+                    and after < 0.25
+                    and after < before - 0.20
+                ):
+                    logger.warning(
+                        "Seam blending reverted the swapped identity "
+                        "(cos_source %.2f -> %.2f); keeping the unblended swap",
+                        before,
+                        after,
+                    )
+                    print(
+                        "[refiner-guard] skipped seam blend "
+                        f"cos_source {before:.2f} -> {after:.2f}",
+                        flush=True,
+                    )
+                else:
+                    result = blended
 
             if face_parser is not None:
                 from scripts.flame_identity.parsing import composite_with_parsing

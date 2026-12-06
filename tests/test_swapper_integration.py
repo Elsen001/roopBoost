@@ -129,3 +129,51 @@ def test_identity_transfer_score_compares_the_swapped_face_with_both_inputs(
     cos_source, cos_target = score
     assert cos_source >= 0.89
     assert abs(cos_target) < 0.2
+
+
+def test_refiner_identity_guard_drops_a_stage_that_reverts_the_swap(monkeypatch):
+    """A relight/repaint stage that restores the target face must not win.
+
+    The guard measures the swapped identity before and after every refiner and
+    keeps the previous frame when a stage drops it back to the target, so the
+    "bütün xanaları seçdim, şəkil dəyişmədi" case still returns the swap.
+    """
+    from types import SimpleNamespace
+
+    target_bgr = np.full((64, 64, 3), 20, dtype=np.uint8)
+    result_bgr = np.full((64, 64, 3), 200, dtype=np.uint8)
+    face = SimpleNamespace(
+        landmark_3d_68=_ring_points(center=(32.0, 32.0), radius=20.0),
+        kps=_ring_points(5, (32.0, 32.0), 10.0),
+    )
+
+    def make_face(vector):
+        return SimpleNamespace(
+            normed_embedding=np.asarray(vector, dtype=np.float32)
+        )
+
+    # First detection is the swapped face (matches the source), the second one
+    # is the target's identity after the destructive refiner ran.
+    detections = iter([make_face([1.0, 0.0]), make_face([0.0, 1.0])])
+    monkeypatch.setattr(
+        swapper, "get_face_single", lambda *args, **kwargs: next(detections)
+    )
+    monkeypatch.setattr(
+        swapper,
+        "_face_detection_array",
+        lambda image: np.zeros((8, 8, 3), dtype=np.uint8),
+    )
+
+    class ReferencePaster:
+        def __call__(self, image, mask_points=None, reference=None):
+            return np.asarray(reference)  # copies the target frame back
+
+    guarded = swapper._apply_face_refiner(
+        result_bgr,
+        target_bgr,
+        [face],
+        ReferencePaster(),
+        identity_guard=np.array([1.0, 0.0], dtype=np.float32),
+    )
+
+    np.testing.assert_array_equal(guarded, result_bgr)

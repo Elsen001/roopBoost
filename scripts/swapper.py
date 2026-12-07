@@ -13,25 +13,55 @@ from scripts.cimage import convert_to_sd
 
 from scripts.roop_logging import logger
 
-def _detect_providers() -> Tuple[List[str], int]:
-    """Use the GPU when the installed ONNX Runtime actually offers it.
+def _cuda_onnx_ready() -> bool:
+    """CUDA provayderinin həqiqətən işlədiyini yoxla.
 
-    The old hardcoded CPU list plus ``ctx_id=0`` meant the pipeline asked for
-    CUDA on machines that only ship the CPU build (and still ran on CPU on
-    machines that do have a GPU).  Detect once, at import time.
+    ``get_available_providers()`` yalnız build-i göstərir: GPU paketi qurulub,
+    amma CUDA/cuDNN kitabxanaları yüklənmirsə sessiya yaradılarkən xəta verir.
+    Kiçik bir ``Identity`` qrafiki ilə provayderi həqiqətən işə salırıq.
     """
     try:
         import onnxruntime
+        from onnx import TensorProto, helper
 
-        available = onnxruntime.get_available_providers()
-    except Exception:  # pragma: no cover - onnxruntime is optional here
-        available = []
-    if "CUDAExecutionProvider" in available:
-        return ["CUDAExecutionProvider", "CPUExecutionProvider"], 0
-    return ["CPUExecutionProvider"], -1
+        if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+            return False
+        graph = helper.make_graph(
+            [helper.make_node("Identity", ["x"], ["y"])],
+            "probe",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        session = onnxruntime.InferenceSession(
+            model.SerializeToString(), providers=["CUDAExecutionProvider"]
+        )
+        session.run(None, {"x": np.ones((1,), dtype=np.float32)})
+        return True
+    except Exception:  # pragma: no cover - CPU paketi və ya çatışmayan kitabxana
+        return False
 
 
-providers, FACE_CTX_ID = _detect_providers()
+_ONNX_RUNTIME: Optional[Tuple[List[str], int]] = None
+
+
+def onnx_runtime() -> Tuple[List[str], int]:
+    """``(providers, ctx_id)`` — bir dəfə hesablanır, tələb olunanda.
+
+    Vacibdir: Hugging Face ZeroGPU-da real CUDA yalnız ``@spaces.GPU`` funksiyası
+    daxilində olur.  Yoxlama import zamanı aparılsaydı, həmişə CPU seçilərdi və
+    üz dəyişdirmə modeli GPU-da olsa da prosessorda işləyərdi.
+    """
+    global _ONNX_RUNTIME
+    if _ONNX_RUNTIME is None:
+        if _cuda_onnx_ready():
+            _ONNX_RUNTIME = (["CUDAExecutionProvider", "CPUExecutionProvider"], 0)
+        else:
+            _ONNX_RUNTIME = (["CPUExecutionProvider"], -1)
+        logger.info(
+            "[onnx] providers=%s ctx_id=%s", _ONNX_RUNTIME[0], _ONNX_RUNTIME[1]
+        )
+    return _ONNX_RUNTIME
 
 
 @dataclass
@@ -54,7 +84,9 @@ def getFaceSwapModel(model_path: str):
         import insightface
 
         CURRENT_FS_MODEL_PATH = model_path
-        FS_MODEL = insightface.model_zoo.get_model(model_path, providers=providers)
+        FS_MODEL = insightface.model_zoo.get_model(
+            model_path, providers=onnx_runtime()[0]
+        )
 
     return FS_MODEL
 
@@ -69,7 +101,7 @@ def _get_face_analyser():
         # (persistent storage on the Space) instead of ``~/.insightface``.
         root = os.environ.get("INSIGHTFACE_HOME") or "~/.insightface"
         FACE_ANALYSER = insightface.app.FaceAnalysis(
-            name="buffalo_l", root=root, providers=providers
+            name="buffalo_l", root=root, providers=onnx_runtime()[0]
         )
     return FACE_ANALYSER
 
@@ -116,7 +148,7 @@ _HARD_ANGLE_STEPS = (25, -25, 40, -40, 55, -55, 75, -75)
 
 def _detect_faces(img_data: np.ndarray, det_size=(640, 640)):
     face_analyser = _get_face_analyser()
-    face_analyser.prepare(ctx_id=FACE_CTX_ID, det_size=det_size)
+    face_analyser.prepare(ctx_id=onnx_runtime()[1], det_size=det_size)
     return face_analyser.get(img_data)
 
 
@@ -250,7 +282,7 @@ def _get_face_hard_angle(img_data: np.ndarray, face_index=0, det_size=(640, 640)
 
 def get_face_single(img_data: np.ndarray, face_index=0, det_size=(640, 640)):
     face_analyser = _get_face_analyser()
-    face_analyser.prepare(ctx_id=FACE_CTX_ID, det_size=det_size)
+    face_analyser.prepare(ctx_id=onnx_runtime()[1], det_size=det_size)
     faces = face_analyser.get(img_data)
 
     if len(faces) == 0 and det_size[0] > 320 and det_size[1] > 320:

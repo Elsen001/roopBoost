@@ -231,6 +231,12 @@ class ICLightPipeline:
                 del value, block
         unet.to(device=device, dtype=dtype)
         unet.eval()
+        # VAE və text encoder də eyni cihaza köçürülməlidir.  Əvvəlki versiya
+        # yalnız UNet-i köçürürdü; GPU-da input cuda-da, VAE ağırlıqları isə
+        # CPU-da qalırdı və "Input type (torch.cuda.HalfTensor) and weight type
+        # (torch.HalfTensor) should be the same" xətası çıxırdı.
+        vae.to(device=device, dtype=dtype)
+        text_encoder.to(device=device, dtype=dtype)
         unet.set_attn_processor(AttnProcessor2_0())
         vae.set_attn_processor(AttnProcessor2_0())
 

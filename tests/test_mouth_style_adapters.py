@@ -318,7 +318,8 @@ def test_sdxl_turbo_refiner_uses_low_denoise_preset():
     out = refiner(np.zeros((32, 32, 3), dtype=np.uint8))
 
     assert out.shape == (32, 32, 3)
-    assert seen["num_inference_steps"] == 4
+    assert seen["num_inference_steps"] == 6
+    assert seen["num_inference_steps"] * seen["strength"] >= 1
     assert seen["strength"] == pytest.approx(0.18)
     assert seen["guidance_scale"] == 0.0
 

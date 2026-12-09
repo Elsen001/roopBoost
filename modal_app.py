@@ -154,7 +154,7 @@ def web_app():
     from scripts.flame_identity.liveportrait import LivePortraitRefiner
     from scripts.flame_identity.onnx_providers import (
         describe_onnx_runtime,
-        onnx_providers,
+        resolve_providers,
     )
     from scripts.flame_identity.parsing import (
         FACEFUSION_BISENET_LABEL_MAP,
@@ -205,7 +205,7 @@ def web_app():
                 model_volume.commit()
                 hyperswap_models[model_name] = HyperSwap256(
                     model_path=model_path,
-                    providers=onnx_providers(),
+                    providers=resolve_providers(),
                 )
             return hyperswap_models[model_name]
 
@@ -224,7 +224,7 @@ def web_app():
                 model_volume.commit()
                 landmark_provider = FaceFusion68LandmarkProvider(
                     model_path=model_path,
-                    providers=onnx_providers(),
+                    providers=resolve_providers(),
                 )
             return landmark_provider
 
@@ -362,7 +362,7 @@ def web_app():
                 model_volume.commit()
                 adaface_provider = AdaFaceEmbeddingProvider(
                     model_path=model_path,
-                    providers=onnx_providers(),
+                    providers=resolve_providers(),
                 )
             return adaface_provider
 
@@ -385,7 +385,7 @@ def web_app():
                     color_order="rgb",
                     num_labels=19,
                     label_map=FACEFUSION_BISENET_LABEL_MAP,
-                    providers=onnx_providers(),
+                    providers=resolve_providers(),
                 )
             return face_parser
 

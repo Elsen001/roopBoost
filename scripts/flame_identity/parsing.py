@@ -29,6 +29,8 @@ try:  # OpenCV is already a project dependency.
 except ImportError as exc:  # pragma: no cover - import-time environment guard
     raise ImportError("opencv-python is required for face parsing") from exc
 
+from .onnx_providers import resolve_providers as default_onnx_providers
+
 
 # --------------------------------------------------------------------------- #
 # CelebAMask-HQ / face_parser label set (19 classes)
@@ -289,7 +291,7 @@ class OnnxFaceParser:
             self.label_map: Optional[np.ndarray] = mapped
         else:
             self.label_map = None
-        self.providers = list(providers or ["CPUExecutionProvider"])
+        self.providers = list(providers) if providers else None
 
     @property
     def available(self) -> bool:
@@ -313,7 +315,8 @@ class OnnxFaceParser:
             ) from exc
 
         self._session = onnxruntime.InferenceSession(
-            str(self.model_path), providers=self.providers
+            str(self.model_path),
+            providers=list(self.providers or default_onnx_providers()),
         )
         return self._session
 

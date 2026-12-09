@@ -6,6 +6,11 @@ therefore treated as *optional* here.  When it is missing, or when the check
 itself raises, the swap continues instead of dying with
 ``ModuleNotFoundError: No module named 'ifnude'`` -- which is what happened
 before on any fresh install (Hugging Face Space, plain ``pip install``, ...).
+
+The gate itself is **opt-in**: ``convert_to_sd(img)`` no longer runs the
+detector unless the caller asks for it (``check_nsfw=True``).  The WebUI used
+to block every explicit target image with no way to turn the check off, so the
+UI now exposes a checkbox and passes its value down.
 """
 
 import logging
@@ -31,6 +36,12 @@ def is_nsfw(img) -> bool:
         return False
 
 
-def convert_to_sd(img):
-    """Return ``[is_flagged, output_file]`` (the shape ``swapper`` expects)."""
-    return [is_nsfw(img), tempfile.NamedTemporaryFile(delete=False, suffix=".png")]
+def convert_to_sd(img, check_nsfw: bool = False):
+    """Return ``[is_flagged, output_file]`` (the shape ``swapper`` expects).
+
+    ``check_nsfw`` defaults to ``False``: the detector is only run when the
+    caller explicitly asks for it, so the pipeline never blocks a frame by
+    itself.  Pass ``True`` to keep the old "flag explicit images" behaviour.
+    """
+    flagged = is_nsfw(img) if check_nsfw else False
+    return [flagged, tempfile.NamedTemporaryFile(delete=False, suffix=".png")]

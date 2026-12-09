@@ -52,7 +52,7 @@ def _run_swap(monkeypatch, seam_blender):
         bbox=np.array([40.0, 40.0, 160.0, 160.0], dtype=np.float32),
     )
 
-    def fake_convert(_image):
+    def fake_convert(_image, **_kwargs):
         return False, tempfile.NamedTemporaryFile(delete=False, suffix=".png")
 
     monkeypatch.setattr(swapper, "convert_to_sd", fake_convert)

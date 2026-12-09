@@ -7,7 +7,6 @@ from pathlib import Path
 import modal
 
 
-MAX_VIDEO_SECONDS = 15
 MODEL_ROOT = "/root/roopboost/models"
 HYPERSWAP_REPO = "facefusion/models-3.3.0"
 HYPERSWAP_REVISION = "6271ab1c4619ceb2e534d65e0ec973f22a9aec38"
@@ -62,7 +61,7 @@ image = (
         "starlette==0.41.3",
         "cython",
         "onnx==1.16.1",
-        "onnxruntime-gpu==1.18.0",
+        "onnxruntime-gpu==1.19.2",
         "opencv-python==4.10.0.84",
         "insightface==0.7.3",
         "ifnude",
@@ -111,7 +110,9 @@ image = (
     gpu="L4",
     cpu=4,
     memory=16384,
-    timeout=1800,
+    # Uzun videolar üçün: 15 saniyə limiti götürüldü, ona görə 30 dəqiqəlik
+    # icra müddəti kifayət etməzdi.
+    timeout=14400,
     scaledown_window=300,
     max_containers=1,
     volumes={MODEL_ROOT: model_volume},
@@ -134,6 +135,7 @@ def web_app():
         get_face_single,
         swap_face,
     )
+    from scripts.cimage import is_nsfw
     from scripts.flame_identity.blending import PyramidBlender
     from scripts.flame_identity.camera import CameraMatcher
     from scripts.flame_identity.frequency import FrequencySeparationRefiner
@@ -150,6 +152,10 @@ def web_app():
     from scripts.flame_identity.hyperswap import HyperSwap256
     from scripts.flame_identity.iclight import ICLightPipeline
     from scripts.flame_identity.liveportrait import LivePortraitRefiner
+    from scripts.flame_identity.onnx_providers import (
+        describe_onnx_runtime,
+        onnx_providers,
+    )
     from scripts.flame_identity.parsing import (
         FACEFUSION_BISENET_LABEL_MAP,
         OnnxFaceParser,
@@ -174,6 +180,12 @@ def web_app():
     flame_model = None
     iclight_refiner = None
 
+    # Resolve the ONNX providers once, at container start, and say out loud
+    # whether the GPU is really being used.  The old code accepted a silent
+    # drop to CPU (an onnxruntime/cuDNN mismatch is enough), which looks exactly
+    # like "the app works, but every model is 20x slower".
+    print(f"[roopboost] {describe_onnx_runtime()}", flush=True)
+
     def extra_views(*views):
         return [view for view in views if view is not None]
 
@@ -193,10 +205,7 @@ def web_app():
                 model_volume.commit()
                 hyperswap_models[model_name] = HyperSwap256(
                     model_path=model_path,
-                    providers=(
-                        "CUDAExecutionProvider",
-                        "CPUExecutionProvider",
-                    ),
+                    providers=onnx_providers(),
                 )
             return hyperswap_models[model_name]
 
@@ -215,10 +224,7 @@ def web_app():
                 model_volume.commit()
                 landmark_provider = FaceFusion68LandmarkProvider(
                     model_path=model_path,
-                    providers=(
-                        "CUDAExecutionProvider",
-                        "CPUExecutionProvider",
-                    ),
+                    providers=onnx_providers(),
                 )
             return landmark_provider
 
@@ -356,10 +362,7 @@ def web_app():
                 model_volume.commit()
                 adaface_provider = AdaFaceEmbeddingProvider(
                     model_path=model_path,
-                    providers=(
-                        "CUDAExecutionProvider",
-                        "CPUExecutionProvider",
-                    ),
+                    providers=onnx_providers(),
                 )
             return adaface_provider
 
@@ -382,10 +385,7 @@ def web_app():
                     color_order="rgb",
                     num_labels=19,
                     label_map=FACEFUSION_BISENET_LABEL_MAP,
-                    providers=(
-                        "CUDAExecutionProvider",
-                        "CPUExecutionProvider",
-                    ),
+                    providers=onnx_providers(),
                 )
             return face_parser
 
@@ -517,6 +517,8 @@ def web_app():
         flame_geometry,
         flame_fit,
         geometry_strength,
+        swap_mouth,
+        nsfw_filter,
         consent,
     ):
         if not consent:
@@ -564,6 +566,9 @@ def web_app():
             refiner=refiners,
             seam_blender=seam_blender,
             landmark_provider=get_landmark_provider(),
+            include_lips=bool(swap_mouth),
+            preserve_mouth=not swap_mouth,
+            nsfw_check=bool(nsfw_filter),
         )
         if result.path is None:
             raise gr.Error("Şəkil emal edilə bilmədi.")
@@ -595,6 +600,8 @@ def web_app():
         flame_fit,
         geometry_strength,
         temporal_stability,
+        swap_mouth,
+        nsfw_filter,
         consent,
         progress=gr.Progress(),
     ):
@@ -615,9 +622,7 @@ def web_app():
         if fps <= 0 or frame_count <= 0 or width <= 0 or height <= 0:
             capture.release()
             raise gr.Error("Videonun texniki məlumatlarını oxumaq mümkün olmadı.")
-        if frame_count / fps > MAX_VIDEO_SECONDS:
-            capture.release()
-            raise gr.Error(f"Video ən çox {MAX_VIDEO_SECONDS} saniyə ola bilər.")
+        # Video uzunluğuna limit yoxdur: bütün kadrlar emal olunur.
 
         output_path = None
         output_ready = False
@@ -661,6 +666,18 @@ def web_app():
                         ok, frame = capture.read()
                         if not ok:
                             break
+                        if index == 0 and nsfw_filter:
+                            # One check for the whole clip: running the detector
+                            # on every frame would be far slower than the swap.
+                            if is_nsfw(
+                                Image.fromarray(
+                                    cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                )
+                            ):
+                                raise gr.Error(
+                                    "NSFW filtri videonu işarələdi. Filtri "
+                                    "söndürüb yenidən cəhd edin."
+                                )
                         if fit is not None:
                             target_face = get_face_single(
                                 frame, int(face_index)
@@ -693,6 +710,12 @@ def web_app():
                             refiner=refiners,
                             seam_blender=seam_blender,
                             landmark_provider=landmark_provider,
+                            include_lips=bool(swap_mouth),
+                            preserve_mouth=not swap_mouth,
+                            # The clip is checked once (first frame) above;
+                            # running the detector per frame would dominate the
+                            # runtime.
+                            nsfw_check=False,
                         )
                         if result.path is not None:
                             try:
@@ -764,7 +787,7 @@ def web_app():
         gr.Markdown(
             "# RoopBoost\n"
             "Yalnız istifadəsinə icazəniz olan şəxslərdən istifadə edin. "
-            f"Video limiti: {MAX_VIDEO_SECONDS} saniyə. "
+            "Video uzunluğuna limit qoyulmayıb. "
             "HyperSwap, FAN, AdaFace, BiSeNet, FLAME, IC-Light və SDXL-Turbo "
             "çəkiləri ilk istifadədə endirilir; LivePortrait ayrıca yüklənir."
         )
@@ -787,6 +810,10 @@ def web_app():
             blend_seams = gr.Checkbox(label="Kənarları çoxzolaqlı qarışdır")
             frequency_separation = gr.Checkbox(
                 label="Dəri teksturasını frequency separation ilə uyğunlaşdır"
+            )
+            swap_mouth = gr.Checkbox(
+                label="Ağız və dodaqları da swap et (bağlıdırsa hədəfin ağzı saxlanılır)",
+                value=False,
             )
         with gr.Accordion("Əlavə GPU modelləri (ilk istifadədə yüklənir)", open=False):
             with gr.Row():
@@ -826,6 +853,10 @@ def web_app():
             label="Bu şəkil və videodan istifadə etməyə icazəm var",
             value=False,
         )
+        nsfw_filter = gr.Checkbox(
+            label="NSFW filtri (eksplicit məzmunu blokla) — istəyə bağlı",
+            value=False,
+        )
         with gr.Tabs():
             with gr.Tab("Şəkil"):
                 target = gr.Image(type="pil", label="Hədəf şəkil")
@@ -856,6 +887,8 @@ def web_app():
                         flame_geometry,
                         flame_fit,
                         geometry_strength,
+                        swap_mouth,
+                        nsfw_filter,
                         consent,
                     ],
                     outputs=output,
@@ -895,6 +928,8 @@ def web_app():
                         flame_fit,
                         geometry_strength,
                         temporal_stability,
+                        swap_mouth,
+                        nsfw_filter,
                         consent,
                     ],
                     outputs=video_output,
@@ -902,7 +937,7 @@ def web_app():
 
     server = FastAPI()
     return gr.mount_gradio_app(
-        server, demo, path="/", auth=auth, max_file_size="100mb"
+        server, demo, path="/", auth=auth, max_file_size="1024mb"
     )
 
 

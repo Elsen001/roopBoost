@@ -13,38 +13,9 @@ from scripts.cimage import convert_to_sd
 
 from scripts.roop_logging import logger
 
-def _cuda_onnx_ready() -> bool:
-    """CUDA provayderinin həqiqətən işlədiyini yoxla.
-
-    ``get_available_providers()`` yalnız build-i göstərir: GPU paketi qurulub,
-    amma CUDA/cuDNN kitabxanaları yüklənmirsə sessiya yaradılarkən xəta verir.
-    Kiçik bir ``Identity`` qrafiki ilə provayderi həqiqətən işə salırıq.
-    """
-    try:
-        import onnxruntime
-        from onnx import TensorProto, helper
-
-        if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
-            return False
-        graph = helper.make_graph(
-            [helper.make_node("Identity", ["x"], ["y"])],
-            "probe",
-            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
-            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])],
-        )
-        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
-        session = onnxruntime.InferenceSession(
-            model.SerializeToString(), providers=["CUDAExecutionProvider"]
-        )
-        session.run(None, {"x": np.ones((1,), dtype=np.float32)})
-        return True
-    except Exception:  # pragma: no cover - CPU paketi və ya çatışmayan kitabxana
-        return False
-
-
-_ONNX_RUNTIME: Optional[Tuple[List[str], int]] = None
-
-
+# Provayder seçimi ``scripts.flame_identity.onnx_providers``-dədir: əvvəlcə CUDA,
+# CPU isə yalnız səbəbi loga yazılmaqla (səssiz eniş yox).  İdxal tənbəl saxlanılır:
+# bu modul A1111 tərəfindən başlanğıcda yüklənir, ağır paketi ora dartmırıq.
 def onnx_runtime() -> Tuple[List[str], int]:
     """``(providers, ctx_id)`` — bir dəfə hesablanır, tələb olunanda.
 
@@ -52,16 +23,16 @@ def onnx_runtime() -> Tuple[List[str], int]:
     daxilində olur.  Yoxlama import zamanı aparılsaydı, həmişə CPU seçilərdi və
     üz dəyişdirmə modeli GPU-da olsa da prosessorda işləyərdi.
     """
-    global _ONNX_RUNTIME
-    if _ONNX_RUNTIME is None:
-        if _cuda_onnx_ready():
-            _ONNX_RUNTIME = (["CUDAExecutionProvider", "CPUExecutionProvider"], 0)
-        else:
-            _ONNX_RUNTIME = (["CPUExecutionProvider"], -1)
-        logger.info(
-            "[onnx] providers=%s ctx_id=%s", _ONNX_RUNTIME[0], _ONNX_RUNTIME[1]
-        )
-    return _ONNX_RUNTIME
+    from scripts.flame_identity.onnx_providers import onnx_runtime as _resolve
+
+    return _resolve()
+
+
+def onnx_provider_summary() -> str:
+    """Log / UI üçün: GPU aktivdir, yoxsa CPU və niyə."""
+    from scripts.flame_identity.onnx_providers import describe_onnx_runtime
+
+    return describe_onnx_runtime()
 
 
 @dataclass
@@ -515,6 +486,36 @@ def _apply_face_refiner(
     return result
 
 
+def _restore_target_mouth(
+    result_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    target_faces: Sequence[Any],
+) -> np.ndarray:
+    """Copy the target's lips and inner mouth back over the swap.
+
+    Used when the caller asked for ``include_lips=False``: without a face
+    parser the swap would otherwise repaint the lips from the source.  Only
+    faces with 68 iBUG landmarks can be masked; others are left alone.
+    """
+    from scripts.flame_identity.mouth import mouth_mask
+
+    result = result_bgr
+    for face in target_faces:
+        points = _face_points(face)
+        if points.shape[0] != 68:
+            continue
+        mask = mouth_mask(points, result.shape, include_inner=True, feather=0.10)
+        if int(mask.max()) == 0:
+            continue
+        alpha = (mask.astype(np.float32) / 255.0)[..., None]
+        blended = (
+            result.astype(np.float32) * (1.0 - alpha)
+            + target_bgr.astype(np.float32) * alpha
+        )
+        result = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    return result
+
+
 def _union_face_mask(
     target_faces: Sequence[Any], shape: Sequence[int], feather: float = 0.08
 ) -> np.ndarray:
@@ -618,6 +619,7 @@ def swap_face(
     mouth_strength: float = 1.0,
     lip_color: float = 0.0,
     landmark_provider: Any = None,
+    nsfw_check: bool = False,
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
 
@@ -637,11 +639,24 @@ def swap_face(
     :class:`scripts.flame_identity.hyperswap.HyperSwap256`.  ``preserve_mouth``
     (default on) restores the target's inner mouth / teeth onto the swap and
     ``lip_color`` optionally matches the target lip tone; both are model-free
-    and work even when no face parser is installed.
+    and work even when no face parser is installed.  Set ``preserve_mouth=False``
+    together with ``include_lips=True`` to let the source lips/mouth come
+    through; ``include_lips=False`` keeps the target's lips untouched.
+
+    ``nsfw_check`` is off by default.  Pass ``True`` to run the optional
+    ``ifnude`` gate and skip the swap on confidently explicit images.
     """
     result_image = target_img
-    converted = convert_to_sd(target_img)
+    try:
+        converted = convert_to_sd(target_img, check_nsfw=nsfw_check)
+    except TypeError:  # a monkeypatched / older convert_to_sd(image) signature
+        converted = convert_to_sd(target_img)
     scale, fn = converted[0], converted[1]
+    if scale:
+        logger.warning(
+            "NSFW filtri hədəf şəkli işarələdi; swap atlandı. "
+            "Filtri söndürmək üçün UI-da «NSFW filtri» seçimini bağlayın."
+        )
     if (model is not None or swapper is not None) and not scale:
         # ``source_img`` may itself be a list; keep the old single-image API.
         if isinstance(source_img, (list, tuple)):
@@ -761,9 +776,14 @@ def swap_face(
                     face_parser,
                     include_lips=include_lips,
                     include_neck=include_neck,
-                    protect_mouth=True,
+                    protect_mouth=preserve_mouth,
                 )
                 result = cv2.cvtColor(parsed.image, cv2.COLOR_RGB2BGR)
+
+            if not include_lips and target_faces:
+                # "Ağız/dodaq swapı" seçimi bağlıdır: parser olsa da olmasa da
+                # hədəfin dodaqları və ağız boşluğu qalsın.
+                result = _restore_target_mouth(result, target_bgr, target_faces)
 
             if preserve_mouth and target_faces:
                 # Run last: seam blending and the parser pass may both touch the

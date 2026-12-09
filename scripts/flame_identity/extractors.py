@@ -18,7 +18,13 @@ import numpy as np
 
 from .align import align_face, five_points_from_68
 from .landmarks import validate_landmarks
+from .onnx_providers import onnx_runtime, resolve_providers
 from .types import LandmarksUnavailable
+
+
+def _ctx_id_for(providers: Sequence[str]) -> int:
+    """insightface ``ctx_id``: CUDA siyahıda varsa 0, əks halda -1."""
+    return 0 if "CUDAExecutionProvider" in providers else -1
 
 
 @runtime_checkable
@@ -98,7 +104,7 @@ class InsightFaceProvider:
     ) -> None:
         self.face_index = int(face_index)
         self.det_size = tuple(int(v) for v in det_size)
-        self.providers = list(providers or ["CPUExecutionProvider"])
+        self.providers = list(providers) if providers else None
         self.name = name
         self._analyser: Any = None
 
@@ -112,10 +118,16 @@ class InsightFaceProvider:
                     "landmark provider"
                 ) from exc
 
+            providers, ctx_id = onnx_runtime()
             self._analyser = insightface.app.FaceAnalysis(
-                name=self.name, providers=self.providers
+                name=self.name, providers=self.providers or providers
             )
-            self._analyser.prepare(ctx_id=0, det_size=self.det_size)
+            # ``ctx_id`` must match the provider list: insightface switches the
+            # detector back to CPU when it gets -1, even with CUDA available.
+            self._analyser.prepare(
+                ctx_id=ctx_id if self.providers is None else _ctx_id_for(self.providers),
+                det_size=self.det_size,
+            )
         return self._analyser
 
     def detect(self, image_rgb: np.ndarray) -> np.ndarray:
@@ -169,9 +181,7 @@ class FaceFusion68LandmarkProvider:
             raise ValueError("pass model_path or an ONNX session")
         self.model_path = Path(model_path).expanduser() if model_path else None
         self._session = session
-        self.providers = list(
-            providers or ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        )
+        self.providers = list(providers) if providers else None
 
     def _ensure_session(self) -> Any:
         if self._session is not None:
@@ -187,7 +197,8 @@ class FaceFusion68LandmarkProvider:
                 "onnxruntime is required for FaceFusion68LandmarkProvider"
             ) from exc
         self._session = onnxruntime.InferenceSession(
-            str(self.model_path), providers=self.providers
+            str(self.model_path),
+            providers=self.providers or resolve_providers(),
         )
         return self._session
 
@@ -366,7 +377,7 @@ class OnnxEmbeddingProvider:
             np.asarray(std, dtype=np.float32).reshape(1, 1, 3), 1e-6
         )
         self.color_order = color_order
-        self.providers = list(providers or ["CPUExecutionProvider"])
+        self.providers = list(providers) if providers else None
         self.output_index = int(output_index)
         self._analyser: Any = None
 
@@ -388,7 +399,8 @@ class OnnxEmbeddingProvider:
                 "onnxruntime is required for OnnxEmbeddingProvider; pass a session"
             ) from exc
         self._session = onnxruntime.InferenceSession(
-            str(self.model_path), providers=self.providers
+            str(self.model_path),
+            providers=self.providers or resolve_providers(),
         )
         return self._session
 
@@ -415,10 +427,14 @@ class OnnxEmbeddingProvider:
                     "insightface is not installed; pass detector=... or an "
                     "already-aligned detector adapter"
                 ) from exc
+            providers, ctx_id = onnx_runtime()
             self._analyser = insightface.app.FaceAnalysis(
-                name="buffalo_l", providers=self.providers
+                name="buffalo_l", providers=self.providers or providers
             )
-            self._analyser.prepare(ctx_id=0, det_size=(640, 640))
+            self._analyser.prepare(
+                ctx_id=ctx_id if self.providers is None else _ctx_id_for(self.providers),
+                det_size=(640, 640),
+            )
         return self._analyser
 
     def _detect(self, image_rgb: np.ndarray) -> np.ndarray:

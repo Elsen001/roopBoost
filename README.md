@@ -131,7 +131,7 @@ python -m pytest tests -q
 ## Private Modal demo
 
 The optional `modal_app.py` serves a small Gradio interface for images and
-videos up to 15 seconds (including source audio). Its Modal URL prompts for a
+videos of any length (including source audio). Its Modal URL prompts for a
 username and password. Create a Modal Secret with your own strong credentials,
 then deploy:
 
@@ -160,3 +160,13 @@ relighting, Laplacian-pyramid blending, and optical-flow video stabilization.
 HyperSwap's 68-point landmark provider also enables mouth preservation and
 landmark-based refiners with the Modal `buffalo_l` detector, which otherwise
 reports 106 points.
+
+Two UI switches are opt-in and off by default:
+
+- **NSFW filtri** — the optional `ifnude` gate. With the box unchecked the
+  detector is never run, so explicit target images/videos are not blocked.
+  When checked, images are checked per image and videos once on the first
+  frame (checking every frame would cost more than the swap itself).
+- **Ağız və dodaqları da swap et** — unchecked keeps the target's lips and
+  inner mouth (`include_lips=False`, `preserve_mouth=True`); checked lets the
+  source lips/mouth through (`include_lips=True`, `preserve_mouth=False`).

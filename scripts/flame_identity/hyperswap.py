@@ -33,6 +33,7 @@ from .align import (
     five_points_from_68,
     invert_affine,
 )
+from .onnx_providers import resolve_providers as _default_providers
 
 _ENV_VAR = "ROOP_HYPERSWAP_MODEL"
 
@@ -128,7 +129,9 @@ class HyperSwap256:
     runner: Optional[Callable[..., np.ndarray]] = None
     input_size: int = 256
     embedding_size: int = 512
-    providers: Sequence[str] = ("CPUExecutionProvider",)
+    #: ``None`` -> :func:`scripts.flame_identity.onnx_providers.onnx_providers`
+    #: (GPU varsa CUDA, yoxsa səbəbi loga yazılmaqla CPU).
+    providers: Optional[Sequence[str]] = None
     input_layout: str = "auto"  # "auto" | "nchw" | "nhwc"
     color_order: str = "rgb"
     mean: Sequence[float] = (0.5, 0.5, 0.5)
@@ -182,7 +185,8 @@ class HyperSwap256:
                 "onnxruntime is required for HyperSwap256; pass a session or runner"
             ) from exc
         self.session = onnxruntime.InferenceSession(
-            str(self.model_path), providers=list(self.providers)
+            str(self.model_path),
+            providers=list(self.providers or _default_providers()),
         )
         return self.session
 

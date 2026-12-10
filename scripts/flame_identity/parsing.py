@@ -443,6 +443,8 @@ def composite_with_parsing(
     parser: Optional[FaceParser] = None,
     *,
     labels: Optional[np.ndarray] = None,
+    labels_swapped: Optional[np.ndarray] = None,
+    parse_swapped: bool = False,
     swap_labels: Optional[Iterable[int]] = None,
     include_lips: bool = True,
     include_neck: bool = False,
@@ -456,6 +458,15 @@ def composite_with_parsing(
     ``original`` must be the target frame *before* the swap.  ``parser`` and
     ``labels`` are alternatives; if both are given, ``labels`` wins.  Everything
     outside the selected labels is copied bit-exactly from ``original``.
+
+    ``parse_swapped=True`` (or an explicit ``labels_swapped``) parses the
+    *swapped* frame as well and takes the face region from it.  Parsing only the
+    target frame makes every pixel the parser does not call "face" revert to the
+    target: when a swapped brow is labelled ``hair`` (or the face has moved a
+    few pixels after LivePortrait/SDXL), the target's brow/lip outline is pasted
+    back over the swap -- the other half of the "two eyebrows" bug.  Occluders
+    (hair, glasses, hats) are still taken from the target labels, so real
+    occlusions stay protected.
 
     ``protect_mouth`` keeps the inner mouth (teeth, tongue, cavity) from the
     target frame while the outer lips still receive swapped pixels.  This is the
@@ -477,28 +488,60 @@ def composite_with_parsing(
         swapped_rgb = swapped_rgb[:, :, ::-1].copy()
 
     if labels is None:
-        if parser is None:
+        if parser is None and labels_swapped is None:
             raise ValueError("pass parser or a pre-computed labels array")
-        labels = parser.parse(original_rgb)
-    label_map = np.asarray(labels)
-    if label_map.shape != original_rgb.shape[:2]:
+        if parser is not None:
+            labels = parser.parse(original_rgb)
+    label_map = np.asarray(labels) if labels is not None else None
+    if label_map is not None and label_map.shape != original_rgb.shape[:2]:
         raise ValueError(
             f"label map shape {label_map.shape} does not match image "
             f"{original_rgb.shape[:2]}"
         )
 
+    if labels_swapped is None and parse_swapped and parser is not None:
+        labels_swapped = parser.parse(swapped_rgb)
+    swapped_labels = (
+        np.asarray(labels_swapped) if labels_swapped is not None else None
+    )
+    if swapped_labels is not None:
+        if swapped_labels.shape != swapped_rgb.shape[:2]:
+            raise ValueError(
+                f"swapped label map shape {swapped_labels.shape} does not match "
+                f"image {swapped_rgb.shape[:2]}"
+            )
+    else:
+        swapped_labels = label_map
+
+    if swapped_labels is None:
+        raise ValueError("pass parser, labels or labels_swapped")
+
     mask = build_swap_mask(
-        label_map,
+        swapped_labels,
         swap_labels=swap_labels,
         include_lips=include_lips,
         include_neck=include_neck,
         include_ears=include_ears,
         protect_mouth=protect_mouth,
     )
+    # Occluders must come from the target frame: the swapper paints over glasses
+    # and hair, so the swapped frame cannot tell us what was in front.
+    if label_map is not None and swapped_labels is not label_map:
+        occluders = np.isin(
+            label_map, np.asarray(sorted(OCCLUDER_LABELS), dtype=label_map.dtype)
+        )
+        mask[occluders] = 0
+
     if protect_mouth:
         inner_mouth = np.isin(
-            label_map, np.asarray(sorted(INNER_MOUTH_LABELS), dtype=label_map.dtype)
+            swapped_labels,
+            np.asarray(sorted(INNER_MOUTH_LABELS), dtype=swapped_labels.dtype),
         )
+        if label_map is not None:
+            inner_mouth = inner_mouth | np.isin(
+                label_map,
+                np.asarray(sorted(INNER_MOUTH_LABELS), dtype=label_map.dtype),
+            )
         mask[inner_mouth] = 0
 
     alpha = mask.astype(np.float32) / 255.0
@@ -525,7 +568,7 @@ def composite_with_parsing(
         image=output,
         mask=mask,
         alpha=alpha,
-        labels=label_map,
+        labels=label_map if label_map is not None else swapped_labels,
     )
 
 

@@ -298,6 +298,21 @@ def test_sh_relighter_uses_reference_and_keeps_outside_exact():
     np.testing.assert_array_equal(result[hard == 0], flat[hard == 0])
 
 
+def test_match_reference_lighting_pulls_output_towards_target_exposure():
+    from scripts.flame_identity.iclight import match_reference_lighting
+
+    output = Image.fromarray(np.full((64, 64, 3), 80, dtype=np.uint8))
+    reference = Image.fromarray(np.full((64, 64, 3), 200, dtype=np.uint8))
+
+    matched = match_reference_lighting(
+        output, reference, strength=1.0, max_gain=0.25
+    )
+    assert np.asarray(matched).mean() > 80 + 10
+
+    unchanged = match_reference_lighting(output, reference, strength=0.0)
+    np.testing.assert_array_equal(np.asarray(unchanged), np.asarray(output))
+
+
 def test_iclight_adapter_forwards_the_reference_and_keywords():
     seen = {}
 
@@ -480,6 +495,24 @@ def test_cover_changed_region_keeps_the_swap_outside_the_landmark_hull():
 # --------------------------------------------------------------------------- #
 # 5a. forehead / hairline extension
 # --------------------------------------------------------------------------- #
+def test_mask_from_points_covers_the_forehead_above_the_brows():
+    """The 68-point hull stops at the brows; compositing needs the forehead."""
+    points = make_face()
+    mask = mask_from_points(points, (320, 320))
+
+    brow_y = float(points[17:27, 1].min())
+    chin_y = float(points[8, 1])
+    face_height = chin_y - brow_y
+    x = int(round(float(points[17:27, 0].mean())))
+
+    forehead_y = int(round(brow_y - 0.15 * face_height))
+    assert mask[forehead_y, x] == 255
+
+    # ... but the mask must not creep into the hair either.
+    hair_y = int(round(brow_y - 0.80 * face_height))
+    assert mask[hair_y, x] == 0
+
+
 def test_derive_forehead_points_sits_above_the_brows():
     points = make_face()
     forehead = derive_forehead_points(points, count=9)

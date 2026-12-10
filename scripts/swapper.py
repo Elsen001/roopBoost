@@ -71,8 +71,20 @@ def _get_face_analyser():
         # the download root so the detector models sit next to the other models
         # (persistent storage on the Space) instead of ``~/.insightface``.
         root = os.environ.get("INSIGHTFACE_HOME") or "~/.insightface"
+        # Ask for the real 68-point network explicitly.  buffalo_l ships
+        # ``1k3d68.onnx``; with the default (load everything) it usually runs
+        # anyway, but pinning the module list guarantees the masks, mouth lock
+        # and parser do not silently fall back to five-point guesses.
         FACE_ANALYSER = insightface.app.FaceAnalysis(
-            name="buffalo_l", root=root, providers=onnx_runtime()[0]
+            name="buffalo_l",
+            root=root,
+            providers=onnx_runtime()[0],
+            allowed_modules=[
+                "detection",
+                "landmark_3d_68",
+                "landmark_2d_106",
+                "recognition",
+            ],
         )
     return FACE_ANALYSER
 
@@ -167,7 +179,8 @@ def _map_face(face, transform, *, mirrored_width=None, note=None):
     (``[sol göz, sağ göz, burun, sol ağız, sağ ağız]``), ona görə sıra
     düzəldilir — əks halda swap üzü aynalanmış şəkildə yapışdırır.
     106/68 nöqtəli əlavə modellər köhnə koordinatda qalmasın deyə silinir;
-    onları FAN ``kps``-dən yenidən hesablayır.
+    təchiz olunmuş real 68 nöqtəli model (və ya ``landmark_3d_68``) onları
+    kadr üzərində yenidən ölçür.
     """
     mapped = _clone_face(face)
 
@@ -294,6 +307,38 @@ def _face_detection_array(image: Image.Image) -> np.ndarray:
     return cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
 
+def _identity_crop(image: Any, face: Any, size: int = 512) -> Image.Image:
+    """Square source-face crop used as IP-Adapter identity conditioning."""
+    pil = _as_pil_image(image).convert("RGB")
+    array = np.asarray(pil)
+    height, width = array.shape[:2]
+
+    bbox = getattr(face, "bbox", None)
+    if bbox is None and hasattr(face, "get"):
+        bbox = face.get("bbox")
+    if bbox is not None:
+        values = np.asarray(bbox, dtype=np.float64).reshape(-1)
+        if values.size >= 4:
+            x0, y0, x1, y1 = (float(v) for v in values[:4])
+            side = max(x1 - x0, y1 - y0) * 1.5
+            if side >= 4.0:
+                side = min(side, float(min(height, width)))
+                centre_x = 0.5 * (x0 + x1)
+                centre_y = 0.5 * (y0 + y1)
+                left = int(round(centre_x - 0.5 * side))
+                top = int(round(centre_y - 0.5 * side))
+                left = min(max(0, left), max(0, width - 1))
+                top = min(max(0, top), max(0, height - 1))
+                right = min(width, left + int(round(side)))
+                bottom = min(height, top + int(round(side)))
+                if right - left >= 4 and bottom - top >= 4:
+                    array = array[top:bottom, left:right]
+
+    crop = Image.fromarray(np.ascontiguousarray(array))
+    resampling = getattr(Image, "Resampling", Image)
+    return crop.resize((size, size), resampling.LANCZOS)
+
+
 def _fuse_source_faces(source_faces: Sequence[Any]) -> Any:
     """Attach the average ArcFace embedding to the first source face.
 
@@ -329,7 +374,15 @@ def _fuse_source_faces(source_faces: Sequence[Any]) -> Any:
 
 
 def _face_points(face: Any) -> np.ndarray:
-    """Best available landmark set for a detected insightface face."""
+    """Best available landmark set for a detected insightface face.
+
+    A detector-native 68 point map wins, then the iBUG-68 prediction attached by
+    the configured landmark provider.  ``buffalo_l`` ships a ``landmark_2d_106``
+    map, not 68; returning it as if it were 68 made every ``requires_68``
+    refiner and the mouth lock silently skip, while the ``106`` indices were
+    still fed to 68-only mask code.
+    """
+    # A detector-native 68-point map is the most accurate signal when present.
     for attribute in ("landmark_3d_68", "landmark_2d_68"):
         points = getattr(face, attribute, None)
         if points is not None:
@@ -337,6 +390,7 @@ def _face_points(face: Any) -> np.ndarray:
             if array.ndim == 2 and array.shape[0] >= 3 and array.shape[1] >= 2:
                 return array[:, :2]
 
+    # Otherwise use the iBUG prediction attached by the landmark provider.
     points = getattr(face, "_roopboost_landmark_68", None)
     if points is None and hasattr(face, "get"):
         points = face.get("_roopboost_landmark_68")
@@ -368,6 +422,115 @@ def _face_points(face: Any) -> np.ndarray:
     )
 
 
+def _native_landmarks_68(face: Any) -> Optional[np.ndarray]:
+    """Real 68-point landmarks already attached by the detector, if any."""
+    for attribute in ("landmark_3d_68", "landmark_2d_68"):
+        points = getattr(face, attribute, None)
+        if points is None and hasattr(face, "get"):
+            points = face.get(attribute)
+        if points is None:
+            continue
+        array = np.asarray(points, dtype=np.float64)
+        if array.ndim == 2 and array.shape[0] == 68 and array.shape[1] >= 2:
+            return array[:, :2]
+    return None
+
+
+def _attach_predicted_landmarks(
+    face: Any,
+    landmark_provider: Any,
+    image_bgr: Optional[np.ndarray] = None,
+) -> Any:
+    """Attach real 68 iBUG points to ``face`` in place.
+
+    A detector that ships ``landmark_3d_68`` (insightface buffalo_l's
+    ``1k3d68.onnx``) already measured the points from pixels, so the provider is
+    not run at all.  Only when the detector has no 68-point map do we fall back
+    to the configured provider; providers that need the frame (the real
+    ``landmark_3d_68`` network) receive ``image_bgr`` and the face bbox.
+    """
+    if face is None:
+        return face
+    if _native_landmarks_68(face) is not None:
+        return face
+    if landmark_provider is None:
+        return face
+
+    keypoints = getattr(face, "kps", None)
+    if keypoints is None and hasattr(face, "get"):
+        keypoints = face.get("kps")
+    if keypoints is None:
+        return face
+    bbox = getattr(face, "bbox", None)
+    if bbox is None and hasattr(face, "get"):
+        bbox = face.get("bbox")
+    try:
+        try:
+            points68 = landmark_provider.predict(
+                keypoints, image=image_bgr, bbox=bbox
+            )
+        except TypeError:
+            # The five-point regressor provider only takes the keypoints.
+            points68 = landmark_provider.predict(keypoints)
+    except Exception as exc:  # pragma: no cover - provider-specific failures
+        logger.warning("68-point landmark prediction failed: %s", exc)
+        return face
+    if isinstance(face, dict):
+        face["_roopboost_landmark_68"] = points68
+    else:
+        try:
+            setattr(face, "_roopboost_landmark_68", points68)
+        except Exception:  # pragma: no cover - exotic face objects
+            pass
+    return face
+
+
+def _refresh_target_faces(
+    image_bgr: np.ndarray,
+    face_indices: Sequence[int],
+    landmark_provider: Any = None,
+) -> List[Any]:
+    """Re-detect every requested face on ``image_bgr`` with fresh landmarks.
+
+    Refiners such as LivePortrait and the diffusion crop repaint the face at a
+    slightly different position.  Reusing the pre-refiner coordinates for the
+    next stage (and for the final mouth lock) stamps features into the wrong
+    place, which is the second half of the "two eyebrows / crooked mouth" bug.
+    """
+    refreshed: List[Any] = []
+    for face_num in face_indices:
+        face = get_face_single(image_bgr, face_index=int(face_num))
+        if face is None:
+            continue
+        refreshed.append(
+            _attach_predicted_landmarks(face, landmark_provider, image_bgr)
+        )
+    return refreshed
+
+
+def _landmark_drift(before: np.ndarray, after: np.ndarray) -> Optional[float]:
+    """Median rigid displacement between two landmark sets, as a fraction of span.
+
+    Expression-sensitive points (brows / lips) are excluded so a smile from
+    LivePortrait is not mistaken for a broken render.  Returns ``None`` when the
+    two sets are not comparable.
+    """
+    a = np.asarray(before, dtype=np.float64).reshape(-1, 2)
+    b = np.asarray(after, dtype=np.float64).reshape(-1, 2)
+    if a.shape != b.shape or a.shape[0] < 3:
+        return None
+    if a.shape[0] == 68:
+        # iBUG: jaw + nose bridge / eyes.  Brows and lips move with expression.
+        stable = np.concatenate([np.arange(0, 17), np.arange(27, 48)])
+    else:
+        stable = np.arange(a.shape[0])
+    span = float(max(np.ptp(a[:, 0]), np.ptp(a[:, 1])))
+    if span < 4.0:
+        return None
+    displacement = np.linalg.norm(b[stable] - a[stable], axis=1)
+    return float(np.median(displacement) / span)
+
+
 def _refiner_sequence(refiner: Any) -> List[Any]:
     """Normalise ``refiner`` (single, list or tuple) into a flat list."""
     if refiner is None:
@@ -375,6 +538,14 @@ def _refiner_sequence(refiner: Any) -> List[Any]:
     if isinstance(refiner, (list, tuple)):
         return [item for item in refiner if item is not None]
     return [refiner]
+
+
+def _refiner_needs_identity(refiner: Any) -> bool:
+    """True when any stage consumes IP-Adapter/FaceID identity conditioning."""
+    return any(
+        getattr(item, "needs_identity", False)
+        for item in _refiner_sequence(refiner)
+    )
 
 
 def _source_embedding(source_face: Any) -> Optional[np.ndarray]:
@@ -411,12 +582,16 @@ def _face_identity_cosine(
 def _apply_face_refiner(
     result_bgr: np.ndarray,
     original_bgr: np.ndarray,
-    target_faces: Sequence[Any],
+    target_faces: List[Any],
     refiner: Any,
     *,
     identity_guard: Optional[np.ndarray] = None,
     guard_floor: float = 0.25,
     guard_drop: float = 0.20,
+    face_indices: Optional[Sequence[int]] = None,
+    landmark_provider: Any = None,
+    geometry_guard: float = 0.06,
+    identity: Any = None,
 ) -> np.ndarray:
     refiners = _refiner_sequence(refiner)
     if not refiners:
@@ -430,7 +605,7 @@ def _apply_face_refiner(
         norm = float(np.linalg.norm(guard))
         guard = guard / norm if norm > 0.0 else None
     current_score = _face_identity_cosine(result, guard) if guard is not None else None
-    for face in target_faces:
+    for face_index, face in enumerate(target_faces):
         points = _face_points(face)
         for item in refiners:
             if getattr(item, "requires_68", False) and points.shape[0] != 68:
@@ -441,15 +616,23 @@ def _apply_face_refiner(
                 )
                 continue
             rgb = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
+            call_kwargs: dict = {"mask_points": points}
+            if identity is not None and getattr(item, "needs_identity", False):
+                call_kwargs["identity"] = identity
             try:
-                refined = item(rgb, mask_points=points, reference=original_rgb)
+                refined = item(rgb, reference=original_rgb, **call_kwargs)
             except TypeError:
-                # Simpler refiners may not accept a reference frame.
-                refined = item(rgb, mask_points=points)
+                # Simpler refiners may not accept a reference frame (or identity).
+                try:
+                    refined = item(rgb, **call_kwargs)
+                except TypeError:
+                    call_kwargs.pop("identity", None)
+                    refined = item(rgb, mask_points=points)
             candidate = cv2.cvtColor(
                 np.clip(np.asarray(refined), 0, 255).astype(np.uint8),
                 cv2.COLOR_RGB2BGR,
             )
+            score = None
             if guard is not None:
                 score = _face_identity_cosine(candidate, guard)
                 if (
@@ -474,16 +657,137 @@ def _apply_face_refiner(
                         flush=True,
                     )
                     continue
+
+            # Geometry guard + landmark refresh.  A stage that re-renders the
+            # face (LivePortrait, SDXL, IC-Light) moves it a little; the next
+            # stage must measure the *new* position, otherwise the mouth lock
+            # and the occlusion pass work on stale coordinates.
+            if (
+                face_indices is not None
+                and face_index < len(face_indices)
+                and getattr(item, "moves_geometry", True)
+            ):
+                # Re-detect only this face: mapping a batch of refreshes back by
+                # position breaks when one requested index was not found.
+                refreshed = _refresh_target_faces(
+                    candidate, [face_indices[face_index]], landmark_provider
+                )
+                if len(refreshed) == 1:
+                    new_face = refreshed[0]
+                    new_points = _face_points(new_face)
+                    drift = _landmark_drift(points, new_points)
+                    if drift is not None and drift > float(geometry_guard):
+                        logger.warning(
+                            "%s shifted the face by %.1f%% of its span (> %.1f%%); "
+                            "keeping the pre-refiner face",
+                            type(item).__name__,
+                            100.0 * drift,
+                            100.0 * float(geometry_guard),
+                        )
+                        print(
+                            f"[refiner-guard] skipped {type(item).__name__} "
+                            f"geometry drift {100.0 * drift:.1f}%",
+                            flush=True,
+                        )
+                        continue
+                    target_faces[face_index] = new_face
+                    face = new_face
+                    points = new_points
+
+            if guard is not None and score is not None:
                 print(
                     f"[refiner] {type(item).__name__} cos_source "
                     f"{current_score if current_score is None else round(current_score, 3)}"
-                    f" -> {score if score is None else round(score, 3)}",
+                    f" -> {round(score, 3)}",
                     flush=True,
                 )
-                if score is not None:
-                    current_score = score
+                current_score = score
             result = candidate
     return result
+
+
+def _warp_target_for_mouth(
+    target_bgr: np.ndarray,
+    old_points: Sequence[np.ndarray],
+    new_points: Sequence[np.ndarray],
+) -> tuple[List[np.ndarray], List[np.ndarray]]:
+    """Move target mouth pixels onto the *result* face pose.
+
+    Refiners (and sometimes the swapper itself) move the face by a few pixels,
+    so the target mouth has to be sampled where it ended up.  Only the rigid
+    pose is estimated, and only from nose/eye landmarks (iBUG 27-47): using the
+    lips would fit the closed expression of the swapped face and squeeze the
+    target's open mouth shut -- which is exactly how "the mouth never opens"
+    happened.
+
+    Returns ``(target_images, target_points)`` with one entry per face:
+    ``target_images[i]`` is the target frame warped by face *i*'s pose and
+    ``target_points[i]`` are the target's own (open/closed) landmarks in the
+    same coordinates.  Mouth masks must use the latter, never the swapped
+    face's landmarks.
+    """
+    targets: List[np.ndarray] = []
+    points_out: List[np.ndarray] = []
+    for before, after in zip(old_points, new_points):
+        a = np.asarray(before, dtype=np.float64).reshape(-1, 2)
+        b = np.asarray(after, dtype=np.float64).reshape(-1, 2)
+        warped_target = target_bgr
+        warped_points = a.copy()
+        if a.shape == b.shape and a.shape[0] >= 5:
+            if a.shape[0] == 68:
+                # Nose bridge / nostrils / eyes: stable while the mouth opens.
+                stable = np.arange(27, 48)
+            else:
+                stable = np.arange(a.shape[0])
+            displacement = np.linalg.norm(b[stable] - a[stable], axis=1)
+            if float(np.median(displacement)) >= 1.0:
+                matrix, _ = cv2.estimateAffinePartial2D(
+                    a[stable].astype(np.float32),
+                    b[stable].astype(np.float32),
+                    method=cv2.LMEDS,
+                )
+                if matrix is not None:
+                    warped_target = cv2.warpAffine(
+                        target_bgr,
+                        matrix,
+                        (target_bgr.shape[1], target_bgr.shape[0]),
+                        flags=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REPLICATE,
+                    )
+                    warped_points = cv2.transform(
+                        a.astype(np.float64)[None], matrix
+                    )[0]
+        targets.append(warped_target)
+        points_out.append(warped_points)
+    return targets, points_out
+
+
+def _restore_target_mouth_at(
+    result_bgr: np.ndarray,
+    target_bgr: np.ndarray,
+    points: np.ndarray,
+) -> np.ndarray:
+    """Composite one target mouth (lips + cavity) onto the swap."""
+    from scripts.flame_identity.mouth import mouth_mask
+
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if points.shape[0] != 68:
+        return result_bgr
+    mask = mouth_mask(
+        points,
+        result_bgr.shape,
+        include_inner=True,
+        feather=0.10,
+        padding=0.03,
+    )
+    if int(mask.max()) == 0:
+        return result_bgr
+    alpha = (mask.astype(np.float32) / 255.0)[..., None]
+    blended = (
+        result_bgr.astype(np.float32) * (1.0 - alpha)
+        + target_bgr.astype(np.float32) * alpha
+    )
+    return np.clip(blended, 0.0, 255.0).astype(np.uint8)
 
 
 def _restore_target_mouth(
@@ -497,22 +801,11 @@ def _restore_target_mouth(
     parser the swap would otherwise repaint the lips from the source.  Only
     faces with 68 iBUG landmarks can be masked; others are left alone.
     """
-    from scripts.flame_identity.mouth import mouth_mask
-
     result = result_bgr
     for face in target_faces:
-        points = _face_points(face)
-        if points.shape[0] != 68:
-            continue
-        mask = mouth_mask(points, result.shape, include_inner=True, feather=0.10)
-        if int(mask.max()) == 0:
-            continue
-        alpha = (mask.astype(np.float32) / 255.0)[..., None]
-        blended = (
-            result.astype(np.float32) * (1.0 - alpha)
-            + target_bgr.astype(np.float32) * alpha
+        result = _restore_target_mouth_at(
+            result, target_bgr, _face_points(face)
         )
-        result = np.clip(blended, 0.0, 255.0).astype(np.uint8)
     return result
 
 
@@ -537,12 +830,15 @@ def _apply_seam_blend(
     original_bgr: np.ndarray,
     target_faces: Sequence[Any],
     blender: Any,
-    feather: float = 0.08,
+    feather: float = 0.0,
 ) -> np.ndarray:
     """Run one multiband / compositing pass over the union of all faces.
 
     Blending per face would let the second face's ``background`` overwrite the
-    first swap, so this pass is done once with a union mask.
+    first swap, so this pass is done once with a union mask.  The union mask is
+    kept hard (``feather=0``) here: ``multiband_blend`` smooths every frequency
+    band itself, while a pre-feathered mask made the coarsest band mix the
+    target's lighting deep inside the swapped face and undo the refiner work.
     """
     from scripts.flame_identity.blending import cover_changed_region, multiband_blend
 
@@ -637,11 +933,14 @@ def swap_face(
     ``swapper`` replaces the insightface model with any object exposing
     ``swap(image_bgr, source_face, target_face)`` -- e.g.
     :class:`scripts.flame_identity.hyperswap.HyperSwap256`.  ``preserve_mouth``
-    (default on) restores the target's inner mouth / teeth onto the swap and
-    ``lip_color`` optionally matches the target lip tone; both are model-free
-    and work even when no face parser is installed.  Set ``preserve_mouth=False``
-    together with ``include_lips=True`` to let the source lips/mouth come
-    through; ``include_lips=False`` keeps the target's lips untouched.
+    (default on) keeps the target's *mouth expression*: an open mouth takes its
+    lips and cavity from the target (otherwise a swap with closed lips kept the
+    mouth shut), while a closed mouth keeps the swapped lips and only protects
+    the lip seam.  ``lip_color`` optionally matches the target lip tone.  Both
+    are model-free and work even when no face parser is installed.  Set
+    ``preserve_mouth=False`` with ``include_lips=True`` to let the source
+    lips/mouth through untouched; ``include_lips=False`` always keeps the
+    target's lips.
 
     ``nsfw_check`` is off by default.  Pass ``True`` to run the optional
     ``ifnude`` gate and skip the swap on confidently explicit images.
@@ -707,27 +1006,39 @@ def swap_face(
                     pass
 
             target_faces = []
-            for face_num in faces_index:
+            target_face_indices = list(faces_index)
+            detected_face_indices = []
+            for face_num in target_face_indices:
                 target_face = get_face_single(target_bgr, face_index=face_num)
                 if target_face is not None:
-                    if landmark_provider is not None:
-                        keypoints = getattr(target_face, "kps", None)
-                        if keypoints is None and hasattr(target_face, "get"):
-                            keypoints = target_face.get("kps")
-                        points68 = landmark_provider.predict(keypoints)
-                        if isinstance(target_face, dict):
-                            target_face["_roopboost_landmark_68"] = points68
-                        else:
-                            setattr(
-                                target_face, "_roopboost_landmark_68", points68
-                            )
+                    _attach_predicted_landmarks(
+                        target_face, landmark_provider, target_bgr
+                    )
                     target_faces.append(target_face)
+                    detected_face_indices.append(int(face_num))
                     if swapper is not None:
                         result = swapper.swap(result, source_face, target_face)
                     else:
                         result = face_swapper.get(result, target_face, source_face)
                 else:
                     logger.info(f"No target face found for {face_num}")
+            # Remember where the face was *before* the generative stages.  The
+            # target mouth must later be warped from this geometry to wherever
+            # the refiner put the face.
+            initial_target_points = [_face_points(face) for face in target_faces]
+
+            # IP-Adapter / FaceID identity reference: the source face crop for
+            # image-prompt adapters and the normalised ArcFace vector for
+            # IP-Adapter-FaceID.  Building it once per frame keeps the refiner
+            # from drifting away from the source identity.
+            identity_reference = (
+                {
+                    "image": _identity_crop(source_views[0], source_face),
+                    "embedding": _source_embedding(source_face),
+                }
+                if _refiner_needs_identity(refiner)
+                else None
+            )
 
             if refiner is not None and target_faces:
                 result = _apply_face_refiner(
@@ -736,11 +1047,27 @@ def swap_face(
                     target_faces,
                     refiner,
                     identity_guard=_source_embedding(source_face),
+                    face_indices=detected_face_indices,
+                    landmark_provider=landmark_provider,
+                    identity=identity_reference,
                 )
 
-            if seam_blender is not None and target_faces:
+            mask_faces = target_faces
+            if (seam_blender is not None or face_parser is not None) and target_faces:
+                # Seam blending / parsing run after the generative stages; make
+                # sure their masks describe the face as it is *now*, not where
+                # the swapper left it.  Keep target_faces untouched: the mouth
+                # step needs the *target's* expression landmarks, not the
+                # (possibly closed) mouth measured on the swapped image.
+                refreshed = _refresh_target_faces(
+                    result, detected_face_indices, landmark_provider
+                )
+                if len(refreshed) == len(target_faces):
+                    mask_faces = refreshed
+
+            if seam_blender is not None and mask_faces:
                 blended = _apply_seam_blend(
-                    result, target_bgr, target_faces, seam_blender
+                    result, target_bgr, mask_faces, seam_blender
                 )
                 guard = _source_embedding(source_face)
                 before = _face_identity_cosine(result, guard)
@@ -777,26 +1104,44 @@ def swap_face(
                     include_lips=include_lips,
                     include_neck=include_neck,
                     protect_mouth=preserve_mouth,
+                    parse_swapped=True,
                 )
                 result = cv2.cvtColor(parsed.image, cv2.COLOR_RGB2BGR)
 
-            if not include_lips and target_faces:
+            if target_faces and (not include_lips or preserve_mouth):
+                # Use the target's own mouth landmarks, moved only by the rigid
+                # face pose measured on nose/eye points.  Re-detecting the mouth
+                # on the swapped image would measure the *swapped* expression;
+                # that closed an open target mouth and squeezed the chin.
+                current_points = [_face_points(face) for face in mask_faces]
+                mouth_targets, mouth_points = _warp_target_for_mouth(
+                    target_bgr, initial_target_points, current_points
+                )
+            else:
+                mouth_targets, mouth_points = [], []
+
+            if not include_lips:
                 # "Ağız/dodaq swapı" seçimi bağlıdır: parser olsa da olmasa da
                 # hədəfin dodaqları və ağız boşluğu qalsın.
-                result = _restore_target_mouth(result, target_bgr, target_faces)
+                for target_image, points in zip(mouth_targets, mouth_points):
+                    result = _restore_target_mouth_at(
+                        result, target_image, points
+                    )
 
-            if preserve_mouth and target_faces:
+            if preserve_mouth:
                 # Run last: seam blending and the parser pass may both touch the
-                # mouth, and the target's inner mouth must win in every case.
+                # mouth, and the target's mouth must win in every case.  An open
+                # target mouth is an expression, so its lips + cavity are taken
+                # from the target (see lock_mouth); a closed mouth keeps the
+                # swapped lips and only protects the seam.
                 from scripts.flame_identity.mouth import lock_mouth
 
-                for face in target_faces:
-                    points = _face_points(face)
+                for target_image, points in zip(mouth_targets, mouth_points):
                     if points.shape[0] != 68:
                         continue
                     result = lock_mouth(
                         result,
-                        target_bgr,
+                        target_image,
                         points,
                         strength=mouth_strength,
                         lip_color=lip_color,

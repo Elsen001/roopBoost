@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+import cv2
 import numpy as np
 
 DEFAULT_PROMPT = "a portrait lit by the same light as the scene, natural shadows"
@@ -60,6 +61,69 @@ def _to_tensor(images: Sequence[Any], device: Any, dtype: Any):
     ]
     tensor = torch.from_numpy(np.stack(arrays, axis=0))
     return tensor.permute(0, 3, 1, 2).to(device=device, dtype=dtype)
+
+
+def match_reference_lighting(
+    output: Any,
+    reference: Any,
+    *,
+    strength: float = 0.35,
+    max_gain: float = 0.25,
+) -> Any:
+    """Pull the generated crop back to the *target* frame's exposure / colour.
+
+    IC-Light's ``*_fc`` checkpoints condition only on the foreground latent and
+    text; the reference image is not a UNet input.  That is fine for generating
+    a relit face, but it means the result follows the model's own idea of the
+    scene light rather than the target frame.  A low-frequency LAB transfer over
+    the central face region makes the supplied reference actually influence the
+    result (and stops a hot relight from drifting away from the frame).
+
+    ``strength=0`` is a no-op.  Returns the same kind of object as ``output``
+    (PIL image or numpy array).
+    """
+    if strength <= 0.0:
+        return output
+    if not 0.0 <= strength <= 1.0:
+        raise ValueError("strength must be in [0, 1]")
+
+    from PIL import Image
+
+    out_pil = _as_pil(output)
+    ref_pil = _as_pil(reference)
+    if ref_pil.size != out_pil.size:
+        ref_pil = ref_pil.resize(out_pil.size, Image.Resampling.LANCZOS)
+    out = np.asarray(out_pil, dtype=np.uint8)
+    ref = np.asarray(ref_pil, dtype=np.uint8)
+    height, width = out.shape[:2]
+    if min(height, width) < 8:
+        return output
+
+    # The face sits in the middle of the FaceCropRefiner crop; the border is
+    # padding / background, so statistics there would only measure the scene.
+    y0, y1 = int(height * 0.2), max(int(height * 0.8), int(height * 0.2) + 1)
+    x0, x1 = int(width * 0.2), max(int(width * 0.8), int(width * 0.2) + 1)
+    out_lab = cv2.cvtColor(out, cv2.COLOR_RGB2LAB).astype(np.float32)
+    ref_lab = cv2.cvtColor(ref, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    out_region = out_lab[y0:y1, x0:x1].reshape(-1, 3)
+    ref_region = ref_lab[y0:y1, x0:x1].reshape(-1, 3)
+    out_mean = out_region.mean(axis=0)
+    ref_mean = ref_region.mean(axis=0)
+    out_std = np.maximum(out_region.std(axis=0), 1e-6)
+    ref_std = np.maximum(ref_region.std(axis=0), 1e-6)
+    gain = np.clip(
+        ref_std / out_std, 1.0 - float(max_gain), 1.0 + float(max_gain)
+    ).astype(np.float32)
+    matched = (out_lab - out_mean) * gain + ref_mean
+    mixed = out_lab * (1.0 - float(strength)) + matched * float(strength)
+    corrected = cv2.cvtColor(
+        np.clip(mixed, 0.0, 255.0).astype(np.uint8), cv2.COLOR_LAB2RGB
+    )
+    result = Image.fromarray(corrected)
+    if isinstance(output, np.ndarray):
+        return np.asarray(result)
+    return result
 
 
 
@@ -303,8 +367,9 @@ class ICLightPipeline:
         prompt: Optional[str] = None,
         negative_prompt: Optional[str] = None,
         num_inference_steps: int = 4,
-        strength: float = 0.35,
+        strength: float = 0.2,
         guidance_scale: float = 0.0,
+        reference_strength: float = 0.35,
         seed: Optional[int] = None,
         output_type: str = "pil",
         **_: Any,
@@ -329,10 +394,17 @@ class ICLightPipeline:
         if seed is not None:
             generator = torch.Generator(device=self.device).manual_seed(int(seed))
 
-        strength = float(strength)
-        effective_steps = max(
-            1, int(round(int(num_inference_steps) / max(strength, 0.05)))
-        )
+        strength = float(np.clip(float(strength), 0.01, 1.0))
+        # ``num_inference_steps`` is the checkpoint's schedule length (4 for the
+        # IC-Light SD1.5 weights).  diffusers then runs
+        # ``int(steps * strength)`` denoise steps.  The old code divided steps
+        # by strength -- 4 / 0.35 -> 11 -- which forced ~3 full denoise steps
+        # and repainted the face instead of relighting it.  Only raise the
+        # schedule when it would otherwise run zero steps.
+        total_steps = max(1, int(num_inference_steps))
+        if total_steps * strength < 1.0:
+            total_steps = max(total_steps, int(np.ceil(1.0 / strength)))
+
         result = self._i2i(
             prompt=prompt or self.prompt,
             negative_prompt=(
@@ -340,7 +412,7 @@ class ICLightPipeline:
             ),
             image=foreground,
             strength=strength,
-            num_inference_steps=effective_steps,
+            num_inference_steps=total_steps,
             guidance_scale=float(guidance_scale),
             cross_attention_kwargs={"concat_conds": concat_conds},
             generator=generator,
@@ -349,6 +421,10 @@ class ICLightPipeline:
             height=self.size,
         )
         output = result.images[0]
+        if reference_image is not None:
+            output = match_reference_lighting(
+                output, reference, strength=float(reference_strength)
+            )
         if output_type == "np":
             return np.asarray(output.convert("RGB"))
         return output
@@ -358,4 +434,5 @@ __all__ = [
     "DEFAULT_NEGATIVE_PROMPT",
     "DEFAULT_PROMPT",
     "ICLightPipeline",
+    "match_reference_lighting",
 ]

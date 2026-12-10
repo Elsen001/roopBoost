@@ -367,6 +367,9 @@ def relight_face(
 class SphericalHarmonicsRelighter:
     """Model-free relighting refiner (no downloads, numpy/OpenCV only)."""
 
+    # Shading changes, geometry does not.
+    moves_geometry = False
+
     strength: float = 0.7
     feather: float = 0.08
     max_gain: float = 2.0
@@ -419,9 +422,17 @@ class ICLightRelighter:
     and, when ``pass_reference`` is true, the target frame under
     ``reference_key`` (``reference_image`` by default).  All model-specific
     arguments can be fixed through ``pipeline_kwargs``.
+
+    IC-Light repaints the crop, so the wrapper must be followed by a landmark
+    refresh in the swapper (``moves_geometry`` is therefore true when used
+    standalone).  Wrapped in ``FaceCropRefiner`` the crop wrapper reports the
+    move instead.
     """
 
     pipeline: Callable[..., Any]
+    # A diffusion relight can shift the face by a few pixels through its VAE
+    # round-trip, so later stages must re-measure the landmarks.
+    moves_geometry = True
     prompt: str = "a portrait lit by the same light as the scene, natural shadows"
     negative_prompt: str = "flat lighting, overexposed, plastic"
     steps: int = 4

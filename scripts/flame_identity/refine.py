@@ -21,6 +21,8 @@ mask.  Nothing outside the crop is touched.
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Mapping as _MappingABC
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, Union
@@ -28,7 +30,9 @@ from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, Union
 import cv2
 import numpy as np
 
-from .harmonize import Refiner, mask_from_points
+from .harmonize import Refiner, face_mask_polygon, mask_from_points
+
+logger = logging.getLogger(__name__)
 
 
 def _as_u8_rgb(image: np.ndarray) -> np.ndarray:
@@ -42,12 +46,82 @@ def _as_u8_rgb(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
+def _as_pil(image: Any):
+    """RGB PIL image from a PIL image or numpy array."""
+    from PIL import Image
+
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    return Image.fromarray(_as_u8_rgb(np.asarray(image)))
+
+
+def _identity_image(identity: Any) -> Any:
+    """The ``ip_adapter_image`` payload of an identity reference."""
+    if isinstance(identity, _MappingABC):
+        return identity.get("image")
+    return identity
+
+
+def _identity_vector(identity: Any) -> Optional[np.ndarray]:
+    """512-d ArcFace vector used by IP-Adapter-FaceID."""
+    vector = identity.get("embedding") if isinstance(identity, _MappingABC) else identity
+    if vector is None:
+        return None
+    array = np.asarray(vector, dtype=np.float32).reshape(-1)
+    if array.size != 512 or not np.all(np.isfinite(array)):
+        return None
+    return np.ascontiguousarray(array)
+
+
+def _faceid_image_embeds(
+    pipeline: Any,
+    identity: Any,
+    guidance: Any = 0.0,
+) -> Optional[list]:
+    """``ip_adapter_image_embeds`` payload from an ArcFace vector.
+
+    FaceID checkpoints condition on a 512-d insightface embedding instead of a
+    CLIP image embedding.  ``torch`` is imported lazily so the rest of the
+    package keeps working without it.
+    """
+    vector = _identity_vector(identity)
+    if vector is None:
+        return None
+    try:
+        import torch
+    except ImportError:  # pragma: no cover - torch is optional
+        return None
+
+    tensor = torch.from_numpy(vector).reshape(1, 1, -1)
+    unet = getattr(pipeline, "unet", None)
+    device = getattr(pipeline, "device", None)
+    if device is None:
+        device = getattr(unet, "device", None)
+    if device is not None:
+        tensor = tensor.to(device)
+    dtype = getattr(unet, "dtype", None)
+    if dtype is not None:
+        tensor = tensor.to(dtype=dtype)
+
+    try:
+        if guidance is not None and float(guidance) > 0.0:
+            tensor = torch.cat([torch.zeros_like(tensor), tensor], dim=0)
+    except (TypeError, ValueError):  # pragma: no cover - unusual scalar type
+        pass
+    return [tensor]
+
+
 def _square_box(
     points: Sequence[Sequence[float]],
     shape: Sequence[int],
     padding: float,
 ) -> Tuple[int, int, int, int]:
-    """Square crop around ``points``, shifted inward when it hits the border."""
+    """Square crop around ``points``, shifted inward when it hits the border.
+
+    The returned box is *exactly* square in pixels.  Rounding each edge
+    independently produced a 1 px taller crop, and ``cv2.resize`` then stretched
+    the face anisotropically inside the diffusion refiner.
+    """
     height, width = int(shape[0]), int(shape[1])
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
     if pts.shape[0] < 3:
@@ -60,20 +134,13 @@ def _square_box(
     centre_x = 0.5 * (x0 + x1)
     centre_y = 0.5 * (y0 + y1)
     side = max(float(x1 - x0), float(y1 - y0), 4.0) * (1.0 + padding)
-    side = max(4.0, min(side, float(min(height, width))))
+    side = int(round(max(4.0, min(side, float(min(height, width))))))
 
-    half = 0.5 * side
-    centre_x = float(np.clip(centre_x, half, width - half))
-    centre_y = float(np.clip(centre_y, half, height - half))
-    left = int(round(centre_x - half))
-    top = int(round(centre_y - half))
-    right = int(round(left + side))
-    bottom = int(round(top + side))
-    left = max(0, left)
-    top = max(0, top)
-    right = min(width, max(left + 4, right))
-    bottom = min(height, max(top + 4, bottom))
-    return left, top, right, bottom
+    left = int(round(centre_x - 0.5 * side))
+    top = int(round(centre_y - 0.5 * side))
+    left = min(max(0, left), max(0, width - side))
+    top = min(max(0, top), max(0, height - side))
+    return left, top, left + side, top + side
 
 
 @dataclass
@@ -101,6 +168,16 @@ class FaceCropRefiner:
     feather: float = 0.08
     interpolation: int = cv2.INTER_CUBIC
     color_order: str = "rgb"
+
+    # The wrapped model repaints the crop, which can shift the face by a few
+    # pixels (VAE round-trip / resampling).  The swapper must re-detect the
+    # landmarks before any later stage (mouth lock, seam blend, occlusion).
+    moves_geometry = True
+
+    @property
+    def needs_identity(self) -> bool:
+        """True when the wrapped model can consume identity conditioning."""
+        return bool(getattr(self.refiner, "needs_identity", False))
 
     def __post_init__(self) -> None:
         if self.color_order not in ("rgb", "bgr"):
@@ -132,7 +209,13 @@ class FaceCropRefiner:
         height, width = source.shape[:2]
 
         pts = np.asarray(mask_points, dtype=np.float64).reshape(-1, 2)
-        left, top, right, bottom = _square_box(pts, (height, width), self.padding)
+        # Size the box around the full mask polygon (including the synthetic
+        # forehead), otherwise the crop cuts the hairline arc and the composite
+        # leaves a hard seam across the forehead.
+        box_points = face_mask_polygon(pts)
+        left, top, right, bottom = _square_box(
+            box_points, (height, width), self.padding
+        )
         crop = source[top:bottom, left:right]
         crop_h, crop_w = crop.shape[:2]
         size_w, size_h = self.crop_size
@@ -201,9 +284,21 @@ class DiffusionRefiner:
     ``reference`` (the pre-swap frame) is accepted for API compatibility but is
     not forwarded: a diffusion refiner should not receive two images unless its
     own wrapper explicitly supports that.
+
+    ``identity_key`` turns on identity conditioning.  Set it to
+    ``"ip_adapter_image"`` for an image-prompt IP-Adapter and ``identity_mode``
+    to ``"image"`` (the source face crop is forwarded), or to
+    ``"ip_adapter_image_embeds"`` with ``identity_mode="embeds"`` for
+    IP-Adapter-FaceID (the source ArcFace embedding is forwarded).  The swapper
+    passes ``identity={"image": ..., "embedding": ...}`` to refiners that expose
+    ``needs_identity``.
     """
 
     pipeline: Callable[..., Any]
+    # img2img round-trips through the VAE; landmarks must be re-measured.
+    moves_geometry = True
+    identity_key: Optional[str] = None
+    identity_mode: str = "image"
     prompt: str = (
         "high quality portrait photo, natural skin texture, detailed pores, "
         "realistic lighting"
@@ -221,6 +316,9 @@ class DiffusionRefiner:
             raise ValueError("steps must be >= 1")
         if not 0.0 < self.strength <= 1.0:
             raise ValueError("strength must be in (0, 1]")
+        if self.identity_mode not in ("image", "embeds"):
+            raise ValueError("identity_mode must be 'image' or 'embeds'")
+        self.needs_identity = bool(self.identity_key)
 
     def __call__(
         self,
@@ -232,6 +330,7 @@ class DiffusionRefiner:
     ) -> np.ndarray:
         from PIL import Image
 
+        identity = kwargs.pop("identity", None)
         array = _as_u8_rgb(image)
         pil = Image.fromarray(array)
 
@@ -244,6 +343,25 @@ class DiffusionRefiner:
         call_kwargs.setdefault("num_inference_steps", self.steps)
         call_kwargs.setdefault("strength", self.strength)
         call_kwargs.setdefault("guidance_scale", self.guidance)
+
+        if identity is not None and self.identity_key:
+            if self.identity_mode == "embeds":
+                embeds = _faceid_image_embeds(
+                    self.pipeline,
+                    identity,
+                    call_kwargs.get("guidance_scale", self.guidance),
+                )
+                if embeds is not None:
+                    call_kwargs[self.identity_key] = embeds
+                else:
+                    logger.warning(
+                        "IP-Adapter-FaceID identity embedding unavailable; "
+                        "running without identity conditioning"
+                    )
+            else:
+                identity_pil = _identity_image(identity)
+                if identity_pil is not None:
+                    call_kwargs[self.identity_key] = _as_pil(identity_pil)
 
         result = self.pipeline(image=pil, **call_kwargs)
         images = getattr(result, "images", result)
@@ -304,9 +422,28 @@ class SDXLTurboRefiner(DiffusionRefiner):
         torch_dtype: Any = None,
         revision: Optional[str] = None,
         cache_dir: Optional[Union[str, Path]] = None,
+        ip_adapter_repo: Optional[str] = None,
+        ip_adapter_subfolder: Optional[str] = "sdxl_models",
+        ip_adapter_weight: Optional[str] = None,
+        ip_adapter_scale: Optional[float] = None,
+        ip_adapter_image_encoder_folder: Optional[str] = "image_encoder",
+        identity_mode: str = "image",
         **kwargs: Any,
     ) -> "SDXLTurboRefiner":
-        """Load an SDXL-Turbo img2img pipeline lazily (torch/diffusers needed)."""
+        """Load an SDXL-Turbo img2img pipeline lazily (torch/diffusers needed).
+
+        Pass ``ip_adapter_repo``/``ip_adapter_weight`` to attach identity
+        conditioning.  For IP-Adapter image prompts use
+        ``identity_mode="image"`` (e.g. ``ip-adapter-plus-face_sdxl_vit-h``);
+        for IP-Adapter-FaceID use ``identity_mode="embeds"`` with
+        ``ip_adapter_repo="h94/IP-Adapter-FaceID"``,
+        ``ip_adapter_weight="ip-adapter-faceid_sdxl.bin"`` and
+        ``ip_adapter_image_encoder_folder=None`` (FaceID consumes ArcFace
+        embeddings, not a CLIP image encoder).
+
+        If the adapter cannot be loaded the pipeline still runs unconditionally
+        (with a warning) instead of failing the whole swap.
+        """
         from .torch_utils import disable_hub_kernels, resolve_torch_dtype
 
         disable_hub_kernels()
@@ -328,7 +465,49 @@ class SDXLTurboRefiner(DiffusionRefiner):
             model_id, **load_kwargs
         )
         pipeline.to(device)
-        return cls(pipeline, **kwargs)
+
+        identity_key: Optional[str] = None
+        if ip_adapter_repo is not None and ip_adapter_weight is not None:
+            if identity_mode not in ("image", "embeds"):
+                raise ValueError("identity_mode must be 'image' or 'embeds'")
+            try:
+                pipeline.load_ip_adapter(
+                    ip_adapter_repo,
+                    subfolder=ip_adapter_subfolder,
+                    weight_name=ip_adapter_weight,
+                    image_encoder_folder=ip_adapter_image_encoder_folder,
+                )
+                if ip_adapter_scale is not None:
+                    pipeline.set_ip_adapter_scale(float(ip_adapter_scale))
+                identity_key = (
+                    "ip_adapter_image_embeds"
+                    if identity_mode == "embeds"
+                    else "ip_adapter_image"
+                )
+                logger.info(
+                    "IP-Adapter loaded: %s/%s (scale %s, mode %s)",
+                    ip_adapter_repo,
+                    ip_adapter_weight,
+                    ip_adapter_scale,
+                    identity_mode,
+                )
+            except Exception as exc:  # pragma: no cover - depends on downloads
+                logger.warning(
+                    "Could not load IP-Adapter %s/%s: %s; SDXL runs without "
+                    "identity conditioning",
+                    ip_adapter_repo,
+                    ip_adapter_weight,
+                    exc,
+                )
+                identity_key = None
+                identity_mode = "image"
+
+        return cls(
+            pipeline,
+            identity_key=identity_key,
+            identity_mode=identity_mode,
+            **kwargs,
+        )
 
 
 # --------------------------------------------------------------------------- #

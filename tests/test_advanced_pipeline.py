@@ -161,6 +161,30 @@ def test_composite_keeps_protected_pixels_bit_exact():
     assert np.array_equal(result.image[0, 0], original[0, 0])  # background
 
 
+def test_composite_uses_swapped_labels_for_the_face_region():
+    """Parsing only the target reverts brows / lips that the swapped frame moved."""
+    original = np.zeros((64, 64, 3), dtype=np.uint8)
+    swapped = np.full((64, 64, 3), 255, dtype=np.uint8)
+    original_labels = np.full((64, 64), BACKGROUND, dtype=np.int32)
+    swapped_labels = original_labels.copy()
+    swapped_labels[20:44, 20:44] = SKIN
+
+    without = composite_with_parsing(
+        swapped, original, labels=original_labels, feather=0.0
+    )
+    np.testing.assert_array_equal(without.image[32, 32], original[32, 32])
+
+    result = composite_with_parsing(
+        swapped,
+        original,
+        labels=original_labels,
+        labels_swapped=swapped_labels,
+        feather=0.0,
+    )
+    np.testing.assert_array_equal(result.image[32, 32], swapped[32, 32])
+    np.testing.assert_array_equal(result.image[2, 2], original[2, 2])
+
+
 def test_protect_occlusions_can_soften_an_existing_mask():
     labels = label_map()
     mask = np.full(labels.shape, 255, dtype=np.uint8)

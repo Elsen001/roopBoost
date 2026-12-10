@@ -211,6 +211,9 @@ def transfer_catchlight(
 class EyeCatchlightTransfer:
     """Refiner adapter for :func:`transfer_catchlight`."""
 
+    # Catchlights are local highlights; face geometry is unchanged.
+    moves_geometry = False
+
     strength: float = 1.0
     feather: float = 0.35
     suppress_source: bool = True

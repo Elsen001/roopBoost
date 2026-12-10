@@ -55,26 +55,92 @@ class CallableRefiner:
         return np.asarray(self.fn(image, **kwargs))
 
 
+def _forehead_arc(points: np.ndarray) -> np.ndarray:
+    """Synthetic hairline points for an iBUG-68 face.
+
+    The 68-point layout stops at the eyebrows and the temples, so the convex
+    hull excludes the whole forehead.  Compositing a refined face with that hull
+    leaves the original (swap) forehead above the brows untouched and puts the
+    seam exactly on the eyebrow line -- the classic "two eyebrows" artefact.
+
+    The arc is anchored on the temple points (0 / 16), the eyebrows (17-26) and
+    the chin (8), so it scales with the face and needs no extra model.
+    """
+    # Only the iBUG-68 layout is understood here.  A 106-point detector map has
+    # different indices, so adding a "forehead" from it would invent a polygon
+    # somewhere else entirely.
+    if points.shape[0] != 68:
+        return np.empty((0, 2), dtype=np.float64)
+
+    chin_y = float(points[8, 1])
+    brow_y = float(points[17:27, 1].min())
+    face_height = max(chin_y - brow_y, 1.0)
+    # Eyebrow -> hairline is roughly 40-45 % of eyebrow -> chin in a frontal
+    # face.  Staying a little on the inside of the hairline is intentional: the
+    # seam should sit in the hair, not on the brows, but must not paint a
+    # refined face over the hair.
+    top_y = brow_y - 0.42 * face_height
+    x0 = float(min(points[0, 0], points[17:27, 0].min()))
+    x1 = float(max(points[16, 0], points[17:27, 0].max()))
+    if x1 - x0 < 1.0:
+        return np.empty((0, 2), dtype=np.float64)
+
+    xs = np.linspace(x0, x1, 13)
+    centre = 0.5 * (x0 + x1)
+    half = max(0.5 * (x1 - x0), 1.0)
+    # Slightly higher in the middle, like a natural hairline.
+    ys = top_y + 0.10 * face_height * ((xs - centre) / half) ** 2
+    return np.stack([xs, ys], axis=1)
+
+
+def face_mask_polygon(points: Sequence[Sequence[float]]) -> np.ndarray:
+    """Landmark polygon used by :func:`mask_from_points` (forehead included).
+
+    Exposed so crop helpers can size their box around the *whole* mask, not just
+    the 68 detector points.  A crop that stops at the eyebrows would cut the
+    synthetic hairline arc and leave a horizontal seam across the forehead.
+    """
+    array = np.asarray(points, dtype=np.float64)
+    if array.ndim == 2 and array.shape[1] > 2:
+        array = array[:, :2]
+    pts = array.reshape(-1, 2)
+    forehead = _forehead_arc(pts)
+    return np.vstack([pts, forehead]) if forehead.size else pts
+
+
 def mask_from_points(
     points: Sequence[Sequence[float]],
     shape: Sequence[int],
     feather: float = 0.08,
     dilation: float = 0.02,
 ) -> np.ndarray:
-    """Soft ``uint8`` mask of the face polygon, feathered *inwards*.
+    """Soft ``uint8`` mask of the face polygon *including the forehead*.
 
-    Feathering inwards (erode, then blur) keeps alpha at zero on the silhouette
-    itself, so no skin is painted over the background.  ``feather`` and
-    ``dilation`` are fractions of the face span, i.e. resolution independent.
+    The 68-point hull has no forehead, so a hull-only mask cuts a refined render
+    at the eyebrow line.  :func:`_forehead_arc` adds the missing hairline; the
+    hull therefore covers the whole visible face.
+
+    Erosion is deliberately only a quarter of ``feather``: a full-strength
+    inward erosion (the old behaviour) shrank a 300 px face mask by ~18 px *per
+    side*, which is what made refiner / relight / camera passes show as a patch
+    with a seam running through the brows.  ``feather`` and ``dilation`` remain
+    fractions of the face span, so the result is resolution independent.
     """
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim == 2 and pts.shape[1] > 2:
+        pts = pts[:, :2]
+    pts = pts.reshape(-1, 2)
     height, width = int(shape[0]), int(shape[1])
     span = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1])))
     if span < 4.0:
         raise ValueError("mask points are too small to describe a face")
 
+    polygon = face_mask_polygon(pts)
+
     mask = np.zeros((height, width), dtype=np.uint8)
-    cv2.fillConvexPoly(mask, cv2.convexHull(np.round(pts).astype(np.int32)), 255)
+    cv2.fillConvexPoly(
+        mask, cv2.convexHull(np.round(polygon).astype(np.int32)), 255
+    )
 
     if dilation > 0:
         radius = max(1, int(round(dilation * span)))
@@ -82,7 +148,11 @@ def mask_from_points(
 
     if feather > 0:
         feather_px = max(2, int(round(feather * span)))
-        mask = cv2.erode(mask, np.ones((2 * feather_px + 1,) * 2, dtype=np.uint8))
+        inset_px = max(0, int(round(0.25 * feather_px)))
+        if inset_px > 0:
+            mask = cv2.erode(
+                mask, np.ones((2 * inset_px + 1,) * 2, dtype=np.uint8)
+            )
         mask = cv2.GaussianBlur(mask, (0, 0), max(1.0, feather_px / 2.5))
     return mask
 
@@ -199,6 +269,9 @@ class ColorHarmonizer:
     the target's lighting.  ``mask_points`` defaults to the plan's retargeted
     landmarks when used through :meth:`RetargetResult.refine`.
     """
+
+    # LAB statistics transfer does not move a single pixel.
+    moves_geometry = False
 
     strength: float = 0.6
     feather: float = 0.08

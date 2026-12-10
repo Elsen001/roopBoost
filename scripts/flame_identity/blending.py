@@ -121,7 +121,8 @@ def cover_changed_region(
     the whole face -- jaw, cheeks, forehead -- so feeding a hull to
     :func:`multiband_blend` makes the background (the *target* face) win over
     the outer swap and the identity silently reverts.  Union the hull with the
-    pixels that really differ, then close small holes and feather outwards.
+    pixels that really differ, then close/dilate small holes.  The mask stays
+    binary on purpose: the multiband pyramid provides the smoothing.
     """
     fg = np.asarray(foreground)
     bg = np.asarray(background)
@@ -153,7 +154,11 @@ def cover_changed_region(
     kernel = np.ones((2 * radius + 1,) * 2, dtype=np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     mask = cv2.dilate(mask, kernel)
-    return cv2.GaussianBlur(mask, (0, 0), max(1.0, radius / 2.0))
+    # Do NOT blur here.  ``multiband_blend`` already feathers every frequency
+    # band; pre-blurring turned the alpha into a wide ramp, so the coarsest band
+    # mixed the *target* face's lighting deep inside the swapped face and
+    # undid the refiner / relight work (visible as a halo around the face).
+    return mask
 
 
 def multiband_blend(

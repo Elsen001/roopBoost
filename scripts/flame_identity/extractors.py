@@ -234,6 +234,112 @@ class FaceFusion68LandmarkProvider:
         return validate_landmarks(mapped)
 
 
+class _LandmarkFace(dict):
+    """Minimal stand-in for ``insightface.app.common.Face``.
+
+    ``insightface.model_zoo.landmark.Landmark.get`` reads ``face.bbox`` and
+    stores the result with ``face[taskname] = pred``; a dict subclass provides
+    both without depending on insightface's app package.
+    """
+
+    def __init__(self, bbox: Sequence[float]) -> None:
+        super().__init__()
+        self.bbox = np.asarray(bbox, dtype=np.float32).reshape(-1)[:4]
+
+
+class InsightFace68LandmarkProvider:
+    """Real 68-point landmarks from insightface's ``1k3d68.onnx``.
+
+    ``FaceFusion68LandmarkProvider`` regresses 68 points from only five
+    keypoints, so every mask, mouth lock and parser step inherits a systematic
+    offset.  This provider runs the actual ``landmark_3d_68`` network on an
+    aligned face crop, so the points are measured from pixels.  It needs the
+    image and the detected face bbox, which the swapper supplies.
+    """
+
+    taskname = "landmark_3d_68"
+
+    def __init__(
+        self,
+        model_path: Optional[str | Path] = None,
+        *,
+        providers: Optional[Sequence[str]] = None,
+    ) -> None:
+        if model_path is None:
+            raise ValueError("pass the path to insightface's 1k3d68.onnx")
+        self.model_path = Path(model_path).expanduser()
+        self.providers = list(providers) if providers else None
+        self._model: Any = None
+
+    def _ensure_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+        if not self.model_path.is_file():
+            raise LandmarksUnavailable(
+                f"68-point landmark model not found: {self.model_path}"
+            )
+        try:
+            import onnxruntime
+            from insightface.model_zoo.landmark import Landmark
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise LandmarksUnavailable(
+                "onnxruntime and insightface are required for the real "
+                "68-point landmark model"
+            ) from exc
+
+        session = onnxruntime.InferenceSession(
+            str(self.model_path),
+            providers=self.providers or resolve_providers(),
+        )
+        # Construct Landmark directly instead of going through ModelRouter:
+        # the router guesses the task from static input dimensions, while this
+        # provider already knows it points at ``1k3d68.onnx``.
+        model = Landmark(model_file=str(self.model_path), session=session)
+        taskname = getattr(model, "taskname", None)
+        if taskname != self.taskname:
+            raise LandmarksUnavailable(
+                f"{self.model_path.name} is not an insightface "
+                f"landmark_3d_68 model (got {taskname!r})"
+            )
+        self._model = model
+        return model
+
+    def predict(
+        self,
+        points5: Sequence[Sequence[float]],
+        *,
+        image: Optional[np.ndarray] = None,
+        bbox: Optional[Sequence[float]] = None,
+    ) -> np.ndarray:
+        points = np.asarray(points5, dtype=np.float32)
+        if points.ndim != 2 or points.shape[0] < 3:
+            raise LandmarksUnavailable(
+                f"expected at least three 2D keypoints, got {points.shape}"
+            )
+        if image is None or bbox is None:
+            raise LandmarksUnavailable(
+                "real 68-point landmarks need image= and bbox=; pass the frame "
+                "you detected the face on"
+            )
+        bbox_array = np.asarray(bbox, dtype=np.float32).reshape(-1)
+        if bbox_array.size < 4:
+            raise LandmarksUnavailable(f"invalid face bbox: {bbox}")
+
+        model = self._ensure_model()
+        try:
+            prediction = model.get(np.asarray(image), _LandmarkFace(bbox_array))
+        except Exception as exc:  # pragma: no cover - model/library specific
+            raise LandmarksUnavailable(
+                f"68-point landmark inference failed: {exc}"
+            ) from exc
+        prediction = np.asarray(prediction, dtype=np.float64)
+        if prediction.ndim != 2 or prediction.shape[0] != 68:
+            raise LandmarksUnavailable(
+                f"68-point model returned shape {prediction.shape}"
+            )
+        return validate_landmarks(prediction[:, :2])
+
+
 class ArrayEmbeddingProvider:
     """Static embedding, useful for tests and pre-computed galleries."""
 

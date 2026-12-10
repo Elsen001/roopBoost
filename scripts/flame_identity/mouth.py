@@ -11,8 +11,10 @@ götürsə də, mənbə şəxsin dişləri və dodaq teksturası hədəfin bağl
 
 Bu modul model tələb etməyən üç qat əlavə edir:
 
-1. **Daxili ağız kilidi** -- dişlər, damaq və ağız boşluğu həmişə hədəf
-   kadrından götürülür; swap yalnız dodaqlara tətbiq olunur.
+1. **Ağız kilidi** -- dişlər, damaq və ağız boşluğu həmişə hədəf kadrından
+   götürülür.  Hədəf ağzı açıqdırsa, dodaqlar da hədəfdən götürülür: açıq ağız
+   *ifadədir*, swapın bağlı dodaqları onu bağlı saxlaya bilməz.  Bağlı ağızda
+   isə dodaqlar swapdan qalır və yalnız dodaq tikişi qorunur.
 2. **Dodaq rəngi transferi** -- hədəfin dodaq tonu (LAB orta/dispersiya) swap
    olunmuş dodaqlara köçürülür, tekstura qalır.
 3. **Histerezis** -- açıq/bağlı ağız qərarı kadr-kadr titrəmir.
@@ -388,11 +390,15 @@ def lock_mouth(
     openness: Optional[float] = None,
     open_threshold: Optional[float] = None,
 ) -> np.ndarray:
-    """Restore the target's inner mouth / teeth onto a swapped face.
+    """Restore the target's mouth / teeth onto a swapped face.
 
-    The outer lips stay swapped (identity), while the inner mouth is copied
-    from ``reference``; this is what removes the classic "source teeth appear in
-    the target's closed mouth" artefact.
+    A closed target mouth keeps the swapped outer lips (identity) and only
+    protects the inner-lip seam; this is what removes the classic "source teeth
+    appear in the target's closed mouth" artefact.  An open/parted target mouth
+    takes the whole mouth -- outer lips and cavity -- from ``reference`` because
+    the opening is the target's expression, not an identity trait: without it a
+    swap rendered with closed lips keeps the mouth shut in eating / speaking
+    videos.
 
     ``labels`` may be a pre-computed parser map for ``reference``.  When only a
     parser object is available it is called lazily.  Without either, teeth are
@@ -437,9 +443,25 @@ def lock_mouth(
             OPEN_THRESHOLD if open_threshold is None else float(open_threshold)
         )
         if ratio >= threshold:
-            inside = inner_mouth_mask(
+            opening = inner_mouth_mask(
                 points, current.shape[:2], feather=feather
             )
+            if int(opening.max()) > 0:
+                # An open mouth is an *expression*: lips and cavity belong to
+                # the target.  Restoring only the inner polygon left the swap's
+                # closed lips sealing the mouth, and teeth got pasted onto the
+                # seam (the "mouth never opens / chin smears" bug).
+                inside = mouth_mask(
+                    points,
+                    current.shape[:2],
+                    include_inner=True,
+                    feather=feather,
+                    padding=0.05,
+                )
+            else:
+                # Landmarks give an "open" ratio but the inner polygon has no
+                # measurable area (degenerate points): nothing to copy.
+                inside = np.zeros(current.shape[:2], dtype=np.uint8)
         else:
             # Closed mouth: protect the inner-lip seam, where an open source
             # mouth would otherwise leak teeth onto the target's lips.  Keep the
@@ -479,6 +501,9 @@ class MouthLock:
     The class is stateful only for the open/closed hysteresis; the image result
     is stateless, so it is safe to reuse across clips after :meth:`reset`.
     """
+
+    # Copies pixels into the existing mouth; the face does not move.
+    moves_geometry = False
 
     preserve_inner: bool = True
     preserve_teeth: bool = True

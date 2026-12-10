@@ -279,6 +279,9 @@ class GazeLock:
         :func:`blink_scores`.
     """
 
+    # Pixels inside the eye region change; the face itself does not move.
+    moves_geometry = False
+
     blink_threshold: float = 0.6
     drift_threshold: float = 0.25
     open_ratio: float = 0.32

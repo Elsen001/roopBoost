@@ -303,6 +303,10 @@ class CrossFrameRefiner:
     changes.
     """
 
+    # Flow-guided texture blending does not redefine the face pose, so no
+    # landmark refresh is needed after it.
+    moves_geometry = False
+
     weight: float = 0.35
     feather: float = 0.08
     method: str = "dis"

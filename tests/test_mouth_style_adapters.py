@@ -6,6 +6,8 @@ and LivePortrait pipelines are injected as tiny fakes.
 
 from types import SimpleNamespace
 
+from PIL import Image
+
 import cv2
 import numpy as np
 import pytest
@@ -115,6 +117,42 @@ def test_facefusion_landmark_provider_aligns_and_unwarps_five_points():
     np.testing.assert_allclose(points68, expected, atol=1e-3)
 
 
+def test_insightface_68_provider_runs_the_real_model_on_the_frame():
+    """The real 68-point network needs the image and bbox, not just 5 points."""
+    from scripts.flame_identity.extractors import (
+        InsightFace68LandmarkProvider,
+    )
+
+    expected = make_face(center=(50.0, 60.0), scale=20.0)
+    image = np.zeros((120, 120, 3), dtype=np.uint8)
+    bbox = np.array([20.0, 30.0, 80.0, 90.0], dtype=np.float32)
+
+    class FakeModel:
+        taskname = "landmark_3d_68"
+        seen = {}
+
+        def get(self, frame, face):
+            self.seen["shape"] = frame.shape
+            self.seen["bbox"] = np.asarray(face.bbox).copy()
+            return np.concatenate([expected, np.zeros((68, 1))], axis=1)
+
+    provider = InsightFace68LandmarkProvider(model_path="1k3d68.onnx")
+    model = FakeModel()
+    provider._model = model
+
+    points68 = provider.predict(
+        np.zeros((5, 2), dtype=np.float32), image=image, bbox=bbox
+    )
+
+    assert points68.shape == (68, 2)
+    np.testing.assert_allclose(points68, expected, atol=1e-6)
+    assert model.seen["shape"] == image.shape
+    np.testing.assert_allclose(model.seen["bbox"], bbox, atol=1e-4)
+
+    with pytest.raises(Exception):
+        provider.predict(np.zeros((5, 2), dtype=np.float32))
+
+
 # --------------------------------------------------------------------------- #
 # mouth geometry / masks
 # --------------------------------------------------------------------------- #
@@ -172,6 +210,22 @@ def test_mouth_lock_refiner_accepts_bgr_and_tracks_hysteresis():
     assert first.shape == swapped.shape
     assert lock._openness is not None
     np.testing.assert_array_equal(second[0, 0], swapped[0, 0])
+
+
+def test_lock_mouth_open_mouth_restores_outer_lips():
+    """An open mouth must take its lips from the target, not stay swapped shut."""
+    points = open_mouth()
+    swapped = np.full((320, 320, 3), 25, dtype=np.uint8)
+    reference = feed_face(color=(180, 140, 120))
+    lips = mouth_mask(points, (320, 320), lips_only=True, feather=0.0) > 0
+    reference[lips] = (210, 70, 70)
+
+    result = lock_mouth(
+        swapped, reference, points, feather=0.0, preserve_teeth=False
+    )
+
+    assert result[lips].mean() > 80
+    np.testing.assert_array_equal(result[0, 0], swapped[0, 0])
 
 
 def test_lock_mouth_protects_closed_mouth_seam():
@@ -304,6 +358,23 @@ def test_frequency_separation_adds_target_texture_only_inside_mask():
     assert again.shape == swapped.shape
 
 
+def test_frequency_refiner_protects_brow_and_lip_edges():
+    """The target's brow / lip edges must not be mixed onto the swapped face."""
+    from scripts.flame_identity.frequency import feature_region_mask
+
+    points = make_face()
+    features = feature_region_mask(points, (320, 320))
+    assert features is not None
+
+    brow = tuple(np.round(points[19]).astype(int))
+    lip = tuple(np.round(points[51]).astype(int))
+    cheek = tuple(np.round(points[4]).astype(int))
+
+    assert features[brow[1], brow[0]] == 255
+    assert features[lip[1], lip[0]] == 255
+    assert features[cheek[1], cheek[0]] == 0
+
+
 # --------------------------------------------------------------------------- #
 # SDXL-Turbo preset
 # --------------------------------------------------------------------------- #
@@ -322,6 +393,56 @@ def test_sdxl_turbo_refiner_uses_low_denoise_preset():
     assert seen["num_inference_steps"] * seen["strength"] >= 1
     assert seen["strength"] == pytest.approx(0.18)
     assert seen["guidance_scale"] == 0.0
+
+
+def test_sdxl_refiner_forwards_the_source_face_to_ip_adapter():
+    """SDXL without identity conditioning repainted a generic face; the source
+    face crop must reach ``ip_adapter_image``."""
+    seen = {}
+
+    def pipeline(image, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(images=[image])
+
+    refiner = SDXLTurboRefiner(pipeline, identity_key="ip_adapter_image")
+    assert refiner.needs_identity is True
+
+    identity = Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8))
+    refiner(
+        np.zeros((32, 32, 3), dtype=np.uint8),
+        identity={"image": identity},
+    )
+
+    assert isinstance(seen["ip_adapter_image"], Image.Image)
+    assert seen["ip_adapter_image"].size == (64, 64)
+    assert "identity" not in seen
+
+    # Without identity conditioning the keyword must not leak to the pipeline.
+    seen.clear()
+    plain = SDXLTurboRefiner(pipeline)
+    plain(np.zeros((32, 32, 3), dtype=np.uint8), identity={"image": identity})
+    assert "ip_adapter_image" not in seen
+
+
+def test_face_crop_refiner_proxies_identity_support():
+    from scripts.flame_identity.refine import _identity_vector, FaceCropRefiner
+
+    def pipeline(image, **kwargs):
+        return SimpleNamespace(images=[image])
+
+    inner = SDXLTurboRefiner(
+        pipeline,
+        identity_key="ip_adapter_image_embeds",
+        identity_mode="embeds",
+    )
+    wrapped = FaceCropRefiner(inner, crop_size=96)
+    assert wrapped.needs_identity is True
+
+    vector = np.linspace(-1.0, 1.0, 512, dtype=np.float32)
+    np.testing.assert_allclose(
+        _identity_vector({"embedding": vector}), vector, atol=1e-6
+    )
+    assert _identity_vector({"embedding": np.zeros(10, dtype=np.float32)}) is None
 
 
 # --------------------------------------------------------------------------- #

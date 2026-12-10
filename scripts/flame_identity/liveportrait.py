@@ -261,6 +261,10 @@ class LivePortraitRefiner(LivePortraitAdapter):
     explicit ``driving=`` keyword instead.
     """
 
+    # LivePortrait re-crops and re-aligns the head; the returned face can sit a
+    # few pixels away from the input landmarks.  Re-detect before the next stage.
+    moves_geometry = True
+
     use_reference_as_driving: bool = True
 
     def __call__(

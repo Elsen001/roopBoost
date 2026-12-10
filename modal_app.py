@@ -21,6 +21,12 @@ LIVEPORTRAIT_REPO = "KlingTeam/LivePortrait"
 LIVEPORTRAIT_REVISION = "82a4fa6735ca58432b6ce39301b4b9ee066dea47"
 SDXL_REPO = "stabilityai/sdxl-turbo"
 SDXL_REVISION = "71153311d3dbb46851df1931d3ca6e939de83304"
+# Identity conditioning for the SDXL pass: IP-Adapter-FaceID consumes the same
+# ArcFace embedding the swapper already computes, so the repaint cannot quietly
+# drift to the target identity (or to a generic face).
+FACEID_REPO = "h94/IP-Adapter-FaceID"
+FACEID_WEIGHT = "ip-adapter-faceid_sdxl.bin"
+FACEID_SCALE = 0.6
 ADAFACE_REPO = "globalnebula/adaface-ir50-ms1mv2-onnx"
 ADAFACE_REVISION = "8633420cb7cd705ea1c5b4ae2f7f9964363a8cd1"
 ADAFACE_FILE = "adaface_ir50_ms1mv2.onnx"
@@ -142,6 +148,7 @@ def web_app():
     from scripts.flame_identity.extractors import (
         AdaFaceEmbeddingProvider,
         FaceFusion68LandmarkProvider,
+        InsightFace68LandmarkProvider,
     )
     from scripts.flame_identity.flame import (
         FlameFit,
@@ -213,20 +220,65 @@ def web_app():
         nonlocal landmark_provider
         with model_load_lock:
             if landmark_provider is None:
-                from huggingface_hub import hf_hub_download
+                from insightface.utils import ensure_available
 
-                model_path = hf_hub_download(
-                    repo_id=LANDMARK_REPO,
-                    filename="fan_68_5.onnx",
-                    revision=LANDMARK_REVISION,
-                    local_dir=str(model_root / "landmarks"),
-                )
+                root = os.environ.get("INSIGHTFACE_HOME") or "~/.insightface"
+                # Download (and cache on the volume) the standard insightface
+                # pack, then use its real ``landmark_3d_68`` network.  The old
+                # ``fan_68_5`` model only *regresses* 68 points from five
+                # keypoints, which left a systematic offset in every mask and
+                # in the mouth lock.
+                model_dir = Path(ensure_available("models", "buffalo_l", root=root))
                 model_volume.commit()
-                landmark_provider = FaceFusion68LandmarkProvider(
-                    model_path=model_path,
-                    providers=resolve_providers(),
-                )
+                model_path = model_dir / "1k3d68.onnx"
+                if model_path.is_file():
+                    landmark_provider = InsightFace68LandmarkProvider(
+                        model_path=model_path,
+                        providers=resolve_providers(),
+                    )
+                else:
+                    # Extremely old packs may lack the 3D landmark model; keep
+                    # the five-point regressor so the pipeline still runs.
+                    from huggingface_hub import hf_hub_download
+
+                    fan_path = hf_hub_download(
+                        repo_id=LANDMARK_REPO,
+                        filename="fan_68_5.onnx",
+                        revision=LANDMARK_REVISION,
+                        local_dir=str(model_root / "landmarks"),
+                    )
+                    model_volume.commit()
+                    print(
+                        "[landmarks] 1k3d68.onnx missing from buffalo_l; "
+                        "falling back to the five-point FAN regressor",
+                        flush=True,
+                    )
+                    landmark_provider = FaceFusion68LandmarkProvider(
+                        model_path=fan_path,
+                        providers=resolve_providers(),
+                    )
             return landmark_provider
+
+    def landmark_68(face, image_bgr):
+        """Real 68-point landmarks for one detected face.
+
+        Prefer the detector's own ``landmark_3d_68``; only run the provider when
+        the frame does not already carry measured 68 points.
+        """
+        native = getattr(face, "landmark_3d_68", None)
+        if native is not None:
+            array = np.asarray(native)
+            if array.ndim == 2 and array.shape[0] == 68:
+                return array[:, :2]
+        provider = get_landmark_provider()
+        try:
+            return provider.predict(
+                face.kps,
+                image=image_bgr,
+                bbox=getattr(face, "bbox", None),
+            )
+        except TypeError:
+            return provider.predict(face.kps)
 
     def get_liveportrait_refiner():
         nonlocal liveportrait_refiner
@@ -341,6 +393,12 @@ def web_app():
                         revision=SDXL_REVISION,
                         cache_dir=str(model_root / "hf_cache"),
                         device="cuda",
+                        ip_adapter_repo=FACEID_REPO,
+                        ip_adapter_subfolder=None,
+                        ip_adapter_weight=FACEID_WEIGHT,
+                        ip_adapter_scale=FACEID_SCALE,
+                        ip_adapter_image_encoder_folder=None,
+                        identity_mode="embeds",
                     ),
                     crop_size=512,
                 )
@@ -458,21 +516,49 @@ def web_app():
         iclight=False,
         temporal_stability=False,
     ):
+        # Only one generative repaint per frame.  LivePortrait, IC-Light and
+        # SDXL each repaint the face; stacking them (LivePortrait -> relight ->
+        # SDXL) makes the last stage render over the previous stage's result,
+        # which is the main source of double brows / drifting mouths.  Keep the
+        # first requested stage and say what was skipped.
+        generative = [
+            name
+            for name, enabled in (
+                ("LivePortrait", liveportrait),
+                ("IC-Light", iclight),
+                ("SDXL-Turbo", sdxl),
+            )
+            if enabled
+        ]
+        if len(generative) > 1:
+            keep = generative[0]
+            print(
+                "[pipeline] " + " + ".join(generative)
+                + f" requested; keeping only {keep} (one generative repaint per frame)",
+                flush=True,
+            )
+            liveportrait = liveportrait and keep == "LivePortrait"
+            iclight = iclight and keep == "IC-Light"
+            sdxl = sdxl and keep == "SDXL-Turbo"
+
         refiners = []
+        # Generative stages first: each one repaints the face, so anything that
+        # only tunes texture / grain must run *after* them or its work is erased.
         if liveportrait:
             refiners.append(get_liveportrait_refiner())
-        if camera_match:
-            refiners.append(CameraMatcher())
-        if relight:
-            refiners.append(SphericalHarmonicsRelighter())
         if iclight:
             refiners.append(get_iclight_refiner())
-        if frequency_separation:
-            refiners.append(FrequencySeparationRefiner())
-        if temporal_stability:
-            refiners.append(CrossFrameRefiner())
         if sdxl:
             refiners.append(get_sdxl_refiner())
+        # Non-generative finishing passes (they do not move the face).
+        if relight:
+            refiners.append(SphericalHarmonicsRelighter())
+        if frequency_separation:
+            refiners.append(FrequencySeparationRefiner())
+        if camera_match:
+            refiners.append(CameraMatcher())
+        if temporal_stability:
+            refiners.append(CrossFrameRefiner())
         seam_blender = PyramidBlender() if blend_seams else None
         return refiners or None, seam_blender
 
@@ -534,7 +620,9 @@ def web_app():
             )
             if target_face is None:
                 raise gr.Error("FLAME həndəsəsi üçün hədəf üz tapılmadı.")
-            target_points = get_landmark_provider().predict(target_face.kps)
+            target_points = landmark_68(
+                target_face, _face_detection_array(target)
+            )
             warped_rgb, _ = retarget_image_to_flame(
                 np.asarray(target.convert("RGB")),
                 target_points,
@@ -567,7 +655,10 @@ def web_app():
             seam_blender=seam_blender,
             landmark_provider=get_landmark_provider(),
             include_lips=bool(swap_mouth),
-            preserve_mouth=not swap_mouth,
+            # Mouth *expression* is always protected (open lips + teeth come
+            # from the target).  ``swap_mouth`` only decides whether the lips
+            # themselves stay swapped when the target mouth is closed.
+            preserve_mouth=True,
             nsfw_check=bool(nsfw_filter),
         )
         if result.path is None:
@@ -683,9 +774,7 @@ def web_app():
                                 frame, int(face_index)
                             )
                             if target_face is not None:
-                                target_points = landmark_provider.predict(
-                                    target_face.kps
-                                )
+                                target_points = landmark_68(target_face, frame)
                                 warped_rgb, _ = retarget_image_to_flame(
                                     cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
                                     target_points,
@@ -711,7 +800,7 @@ def web_app():
                             seam_blender=seam_blender,
                             landmark_provider=landmark_provider,
                             include_lips=bool(swap_mouth),
-                            preserve_mouth=not swap_mouth,
+                            preserve_mouth=True,
                             # The clip is checked once (first frame) above;
                             # running the detector per frame would dominate the
                             # runtime.
@@ -812,7 +901,10 @@ def web_app():
                 label="Dəri teksturasını frequency separation ilə uyğunlaşdır"
             )
             swap_mouth = gr.Checkbox(
-                label="Ağız və dodaqları da swap et (bağlıdırsa hədəfin ağzı saxlanılır)",
+                label=(
+                    "Ağız və dodaqları da swap et (açıq ağız hərəkəti həmişə "
+                    "hədəfdən götürülür)"
+                ),
                 value=False,
             )
         with gr.Accordion("Əlavə GPU modelləri (ilk istifadədə yüklənir)", open=False):

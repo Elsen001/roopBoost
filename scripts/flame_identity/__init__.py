@@ -67,6 +67,7 @@ from .extractors import (
     CallableProvider,
     EmbeddingProvider,
     FaceFusion68LandmarkProvider,
+    InsightFace68LandmarkProvider,
     InsightFaceEmbeddingProvider,
     InsightFaceProvider,
     JsonProvider,
@@ -135,7 +136,7 @@ from .hyperswap import (
     find_hyperswap_model,
     load_hyperswap_model,
 )
-from .iclight import ICLightPipeline
+from .iclight import ICLightPipeline, match_reference_lighting
 from .identity_fusion import (
     EmbeddingFusion,
     IdentityGallery,
@@ -319,7 +320,9 @@ __all__ = [
     "GazeLock",
     "ICLightPipeline",
     "ICLightRelighter",
+    "match_reference_lighting",
     "IdentityGallery",
+    "InsightFace68LandmarkProvider",
     "InsightFaceEmbeddingProvider",
     "InsightFaceProvider",
     "JsonProvider",

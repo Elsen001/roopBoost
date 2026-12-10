@@ -70,7 +70,26 @@ def _face_mask(
         return result
     if mask_points is None:
         raise ValueError("pass mask_points or mask")
-    return mask_from_points(mask_points, shape, feather=feather)
+    soft = mask_from_points(mask_points, shape, feather=feather)
+    if feather <= 0:
+        return soft
+
+    # The camera tests (and the swap contract) require every pixel outside the
+    # hard landmark hull to stay bit-exact, so the mask cannot fade *outward*.
+    # Fading inward with a smoothstep gives a soft grain/blur transition that
+    # still reaches exactly zero on the silhouette; clipping with ``min`` would
+    # leave a hard 128 -> 0 step there.
+    hard = mask_from_points(mask_points, shape, feather=0.0)
+    points = np.asarray(mask_points, dtype=np.float64).reshape(-1, 2)
+    span = float(max(np.ptp(points[:, 0]), np.ptp(points[:, 1])))
+    feather_px = max(2.0, float(feather) * span)
+
+    inside = (hard > 127).astype(np.uint8)
+    depth = cv2.distanceTransform(inside, cv2.DIST_L2, 5)
+    ramp = np.clip(depth / feather_px, 0.0, 1.0)
+    ramp = ramp * ramp * (3.0 - 2.0 * ramp)  # smoothstep, 0 at the hull edge
+    region = np.clip(soft.astype(np.float32) * ramp, 0.0, 255.0)
+    return region.astype(np.uint8)
 
 
 def _flat_selection(gray: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -543,6 +562,9 @@ class CameraMatcher:
     blur / grain:
         Independent switches for debugging or when a restorer adds its own.
     """
+
+    # Blur / grain do not move the face: skip the expensive landmark refresh.
+    moves_geometry = False
 
     strength: float = 1.0
     feather: float = 0.08

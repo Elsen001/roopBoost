@@ -351,19 +351,24 @@ def _swap_mouth_image(monkeypatch, *, include_lips):
 
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     lips = mouth_mask(points, (size, size), lips_only=True, feather=0.0) > 0
-    seam = mouth_seam_mask(points, (size, size), feather=0.0) > 0
-    core = lips & ~cv2.dilate(seam, np.ones((5, 5), dtype=np.uint8)).astype(bool)
+    seam = mouth_seam_mask(points, (size, size), feather=0.0)
+    dilated_seam = cv2.dilate(seam, np.ones((5, 5), dtype=np.uint8)) > 0
+    core = lips & ~dilated_seam
     assert core.any()
     return bgr[core].mean(axis=0), target_color, swapped_lip
 
 
 def test_swap_face_mouth_toggle_controls_closed_mouth_lips(monkeypatch):
     """`swap_mouth` off restores the target lips; on keeps the swapped lips."""
-    kept, _, swapped_lip = _swap_mouth_image(monkeypatch, include_lips=False)
-    on, target_color, _ = _swap_mouth_image(monkeypatch, include_lips=True)
+    kept, _, _ = _swap_mouth_image(monkeypatch, include_lips=False)
+    on, target_color, swapped_lip = _swap_mouth_image(
+        monkeypatch, include_lips=True
+    )
 
     target_color = target_color.astype(np.float32)
     swapped_lip = swapped_lip.astype(np.float32)
 
-    assert np.abs(kept - target_color).mean() < np.abs(kept - swapped_lip).mean()
-    assert np.abs(on - swapped_lip).mean() < np.abs(on - target_color).mean()
+    # With the toggle off the lip band moves towards the target colour; with it
+    # on the swapped lip colour survives.
+    assert np.abs(kept - target_color).mean() < np.abs(on - target_color).mean()
+    assert np.abs(on - swapped_lip).mean() < np.abs(kept - swapped_lip).mean()

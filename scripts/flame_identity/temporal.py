@@ -33,6 +33,7 @@ import cv2
 import numpy as np
 
 from .harmonize import mask_from_points
+from .landmarks import face_span
 
 
 # --------------------------------------------------------------------------- #
@@ -47,6 +48,156 @@ def _as_u8_rgb(image: np.ndarray) -> np.ndarray:
     if arr.dtype != np.uint8:
         arr = np.clip(arr, 0, 255).astype(np.uint8)
     return np.ascontiguousarray(arr)
+
+
+# --------------------------------------------------------------------------- #
+# landmark jitter filter (One Euro)
+# --------------------------------------------------------------------------- #
+class OneEuroFilter:
+    """Adaptive low-pass: strong at rest, weak during fast head motion.
+
+    A plain EMA on face landmarks either leaves jitter (short memory) or makes
+    the whole swapped face lag behind the head (long memory).  One Euro uses
+    the *speed* of the signal: the cutoff rises with it, so a still face is
+    heavily smoothed while a moving head passes through almost untouched.
+    """
+
+    def __init__(
+        self,
+        min_cutoff: float = 1.5,
+        beta: float = 8.0,
+        d_cutoff: float = 1.0,
+    ) -> None:
+        if min_cutoff <= 0 or d_cutoff <= 0 or beta < 0:
+            raise ValueError("One Euro cutoffs must be positive")
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self._x: Optional[float] = None
+        self._dx = 0.0
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * np.pi * max(float(cutoff), 1e-6))
+        return 1.0 / (1.0 + tau / max(float(dt), 1e-6))
+
+    @staticmethod
+    def _lowpass(value: float, alpha: float, previous: float) -> float:
+        return alpha * value + (1.0 - alpha) * previous
+
+    def reset(self) -> None:
+        self._x = None
+        self._dx = 0.0
+
+    def __call__(
+        self, value: float, dt: float, *, beta: Optional[float] = None
+    ) -> float:
+        if self._x is None:
+            self._x = float(value)
+            self._dx = 0.0
+            return self._x
+        derivative = (float(value) - self._x) / max(float(dt), 1e-6)
+        smoothed_derivative = self._lowpass(
+            derivative,
+            self._alpha(self.d_cutoff, dt),
+            self._dx,
+        )
+        cutoff = self.min_cutoff + float(
+            self.beta if beta is None else beta
+        ) * abs(smoothed_derivative)
+        self._x = self._lowpass(
+            float(value), self._alpha(cutoff, dt), self._x
+        )
+        self._dx = smoothed_derivative
+        return self._x
+
+
+class _LandmarkState:
+    def __init__(self, smoother: "LandmarkSmoother") -> None:
+        self.filters = [
+            [OneEuroFilter(smoother.min_cutoff, smoother.beta, smoother.d_cutoff)
+             for _ in range(2)]
+            for _ in range(5)
+        ]
+        self.last: Optional[np.ndarray] = None
+
+    def reset(self) -> None:
+        for row in self.filters:
+            for item in row:
+                item.reset()
+        self.last = None
+
+
+class LandmarkSmoother:
+    """Stabilise the five alignment points of a face across video frames.
+
+    Only the keypoints are filtered.  ``swapper._stabilize_face_landmarks``
+    then applies the resulting rigid delta to the 68-point map, so the mouth
+    lock and parser masks move with the stabilised pose instead of the raw
+    per-frame detection noise.  A large jump resets the state (scene cut,
+    person switch) instead of smearing the previous face into the new one.
+    """
+
+    def __init__(
+        self,
+        *,
+        fps: float = 30.0,
+        min_cutoff: float = 1.5,
+        beta: float = 8.0,
+        d_cutoff: float = 1.0,
+        reset_jump: float = 0.35,
+    ) -> None:
+        if fps <= 0 or not np.isfinite(fps):
+            fps = 30.0
+        if reset_jump <= 0:
+            raise ValueError("reset_jump must be positive")
+        self.fps = float(fps)
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self.reset_jump = float(reset_jump)
+        self._states: dict[object, _LandmarkState] = {}
+
+    def reset(self, key: object = 0) -> None:
+        state = self._states.get(key)
+        if state is not None:
+            state.reset()
+
+    def smooth(
+        self, points: Sequence[Sequence[float]], *, key: object = 0
+    ) -> np.ndarray:
+        array = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        if array.shape[0] < 5:
+            raise ValueError("landmark smoothing needs five alignment points")
+        array = array[:5]
+        if not np.all(np.isfinite(array)):
+            raise ValueError("landmark smoothing received non-finite points")
+
+        state = self._states.get(key)
+        if state is None:
+            state = _LandmarkState(self)
+            self._states[key] = state
+
+        span = max(face_span(array), 1.0)
+        if state.last is not None:
+            jump = float(
+                np.median(np.linalg.norm(array - state.last, axis=1)) / span
+            )
+            if jump > self.reset_jump:
+                state.reset()
+        state.last = array.copy()
+
+        dt = 1.0 / self.fps
+        # beta is specified in normalised face units; convert the pixel-speed
+        # derivative into those units so the filter is scale-invariant.
+        beta = self.beta / span
+        output = np.empty_like(array)
+        for point in range(5):
+            for axis in range(2):
+                output[point, axis] = state.filters[point][axis](
+                    array[point, axis], dt, beta=beta
+                )
+        return output
 
 
 def _gray(image: np.ndarray) -> np.ndarray:

@@ -252,7 +252,7 @@ def web_app():
         ICLightRelighter,
         SphericalHarmonicsRelighter,
     )
-    from scripts.flame_identity.temporal import CrossFrameRefiner
+    from scripts.flame_identity.temporal import CrossFrameRefiner, LandmarkSmoother
 
     auth = (os.environ["ROOP_USERNAME"], os.environ["ROOP_PASSWORD"])
     model_root = Path(MODEL_ROOT)
@@ -841,6 +841,7 @@ def web_app():
         flame_fit,
         geometry_strength,
         temporal_stability,
+        stabilize_landmarks,
         swap_mouth,
         nsfw_filter,
         consent,
@@ -883,6 +884,11 @@ def web_app():
             )
             swapper = get_hyperswap(model_name, pixel_boost)
             landmark_provider = get_landmark_provider(landmark_backend)
+            landmark_smoother = (
+                LandmarkSmoother(fps=float(fps))
+                if stabilize_landmarks
+                else None
+            )
             parser = get_face_parser() if occlusion else None
             flame = None
             fit = None
@@ -951,6 +957,7 @@ def web_app():
                             refiner=refiners,
                             seam_blender=seam_blender,
                             landmark_provider=landmark_provider,
+                            landmark_smoother=landmark_smoother,
                             include_lips=bool(swap_mouth),
                             preserve_mouth=True,
                             # The clip is checked once (first frame) above;
@@ -1048,6 +1055,12 @@ def web_app():
                 value=256,
                 label="HyperSwap pixel boost",
             )
+        gr.Markdown(
+            "**Pixel boost:** 512+ daha detallıdır, lakin video üçün 256 daha "
+            "sabitdir. Titrəmə görsəniz 256 seçin; video tabında "
+            "«Landmark titrəməsini azalt» və «Kadrlar arası sabitlik» "
+            "seçimlərini aktiv saxlayın."
+        )
         source = gr.Image(type="pil", label="Mənbə üz şəkli")
         with gr.Accordion("Əlavə mənbə baxışları (eyni şəxs)", open=False):
             with gr.Row():
@@ -1186,9 +1199,14 @@ def web_app():
                 )
                 video_submit = gr.Button("Videonu emal et", variant="primary")
                 video_output = gr.Video(label="Nəticə video")
-                temporal_stability = gr.Checkbox(
-                    label="Kadrlar arası sabitlik (optik axın)"
-                )
+                with gr.Row():
+                    temporal_stability = gr.Checkbox(
+                        label="Kadrlar arası sabitlik (optik axın)"
+                    )
+                    stabilize_landmarks = gr.Checkbox(
+                        label="Landmark titrəməsini azalt (video, tövsiyə)",
+                        value=True,
+                    )
                 video_submit.click(
                     swap_video,
                     inputs=[
@@ -1214,6 +1232,7 @@ def web_app():
                         flame_fit,
                         geometry_strength,
                         temporal_stability,
+                        stabilize_landmarks,
                         swap_mouth,
                         nsfw_filter,
                         consent,

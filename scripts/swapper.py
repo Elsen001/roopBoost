@@ -494,6 +494,110 @@ def _attach_predicted_landmarks(
     return face
 
 
+def _stabilize_face_landmarks(
+    face: Any, smoother: Any, *, key: object = 0
+) -> Any:
+    """Apply a video landmark smoother to one detected face in place.
+
+    The five alignment points are filtered by the caller's smoother.  Their
+    rigid delta is then applied to the 68-point map (and bbox), so the mouth
+    lock and parser masks follow the stabilised pose instead of the raw
+    frame-to-frame detector noise.
+    """
+    if face is None or smoother is None:
+        return face
+    if not hasattr(smoother, "smooth"):
+        raise TypeError("landmark_smoother must expose smooth(points, key=...)")
+    keypoints = getattr(face, "kps", None)
+    if keypoints is None and hasattr(face, "get"):
+        keypoints = face.get("kps")
+    if keypoints is None:
+        return face
+    original = np.asarray(keypoints, dtype=np.float64).reshape(-1, 2)
+    if original.shape[0] < 5 or not np.all(np.isfinite(original)):
+        return face
+
+    smoothed = np.asarray(
+        smoother.smooth(original[:5], key=key), dtype=np.float64
+    ).reshape(-1, 2)
+    if smoothed.shape != (5, 2) or not np.all(np.isfinite(smoothed)):
+        return face
+
+    from scripts.flame_identity.landmarks import apply_similarity, similarity_fit
+
+    try:
+        scale, rotation, translation = similarity_fit(original[:5], smoothed)
+    except ValueError:
+        return face
+
+    def _move(points: Any) -> Optional[np.ndarray]:
+        array = np.asarray(points, dtype=np.float64)
+        if array.ndim != 2 or array.shape[0] < 3 or array.shape[1] < 2:
+            return None
+        moved = apply_similarity(array[:, :2], scale, rotation, translation)
+        if array.shape[1] >= 3:
+            moved = np.concatenate([moved, array[:, 2:]], axis=1)
+        return moved.astype(np.float32)
+
+    moved_keypoints = _move(original)
+    if moved_keypoints is not None:
+        try:
+            setattr(face, "kps", moved_keypoints)
+        except Exception:  # pragma: no cover - exotic face objects
+            pass
+
+    for attribute in (
+        "_roopboost_landmark_68",
+        "landmark_3d_68",
+        "landmark_2d_68",
+        "landmark_2d_106",
+    ):
+        points = getattr(face, attribute, None)
+        if points is None and hasattr(face, "get"):
+            points = face.get(attribute)
+        if points is None:
+            continue
+        moved = _move(points)
+        if moved is None:
+            continue
+        if isinstance(face, dict):
+            face[attribute] = moved
+        else:
+            try:
+                setattr(face, attribute, moved)
+            except Exception:  # pragma: no cover
+                pass
+
+    bbox = getattr(face, "bbox", None)
+    if bbox is not None:
+        box = np.asarray(bbox, dtype=np.float64).reshape(-1)
+        if box.size >= 4:
+            corners = np.array(
+                [
+                    [box[0], box[1]],
+                    [box[2], box[1]],
+                    [box[2], box[3]],
+                    [box[0], box[3]],
+                ],
+                dtype=np.float64,
+            )
+            corners = apply_similarity(corners, scale, rotation, translation)
+            moved_bbox = np.array(
+                [
+                    corners[:, 0].min(),
+                    corners[:, 1].min(),
+                    corners[:, 0].max(),
+                    corners[:, 1].max(),
+                ],
+                dtype=np.float32,
+            )
+            try:
+                setattr(face, "bbox", moved_bbox)
+            except Exception:  # pragma: no cover
+                pass
+    return face
+
+
 def _refresh_target_faces(
     image_bgr: np.ndarray,
     face_indices: Sequence[int],
@@ -924,6 +1028,7 @@ def swap_face(
     mouth_strength: float = 1.0,
     lip_color: float = 0.0,
     landmark_provider: Any = None,
+    landmark_smoother: Any = None,
     nsfw_check: bool = False,
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
@@ -950,6 +1055,12 @@ def swap_face(
     ``preserve_mouth=False`` with ``include_lips=True`` to let the source
     lips/mouth through untouched; ``include_lips=False`` always keeps the
     target's lips.
+
+    ``landmark_smoother`` is a stateful video helper (usually
+    :class:`scripts.flame_identity.temporal.LandmarkSmoother`).  It filters the
+    five alignment points across frames and applies the same rigid delta to the
+    68-point map, cutting the frame-to-frame "face tremble" that becomes more
+    visible with high-resolution pixel boost.
 
     ``nsfw_check`` is off by default.  Pass ``True`` to run the optional
     ``ifnude`` gate and skip the swap on confidently explicit images.
@@ -1022,6 +1133,9 @@ def swap_face(
                 if target_face is not None:
                     _attach_predicted_landmarks(
                         target_face, landmark_provider, target_bgr
+                    )
+                    _stabilize_face_landmarks(
+                        target_face, landmark_smoother, key=int(face_num)
                     )
                     target_faces.append(target_face)
                     detected_face_indices.append(int(face_num))

@@ -253,6 +253,8 @@ from .retarget import (
 from .temporal import (
     CrossFrameRefiner,
     FlowEstimator,
+    LandmarkSmoother,
+    OneEuroFilter,
     TemporalAttentionWindow,
     blend_warped,
     estimate_flow,
@@ -300,6 +302,8 @@ __all__ = [
     "CallableRefiner",
     "ColorHarmonizer",
     "CrossFrameRefiner",
+    "LandmarkSmoother",
+    "OneEuroFilter",
     "DiffusionRefiner",
     "EmbeddingFusion",
     "EmbeddingProvider",

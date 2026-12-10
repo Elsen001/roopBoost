@@ -205,12 +205,18 @@ FaceFusion 3.3.0 model set.** The UI's **HyperSwap pixel boost** selector
 (256/512/768/1024) uses FaceFusion's sub-pixel phase-plane method: 512 splits
 the larger aligned crop into 2x2 phase planes (4 model runs), 768 into 3x3 and
 1024 into 4x4. 512 is the recommended detail/speed balance; 768 and 1024 are
-much heavier and can show phase-boundary artefacts. Programmatically:
+much heavier and can show phase-boundary artefacts. For **video**, 256 is the
+safer default: higher boost also amplifies per-frame detector/landmark noise.
+The video tab now enables `LandmarkSmoother` (One Euro filter on the five
+alignment points) by default; it can be disabled independently of the optical
+flow stabilizer. Programmatically:
 
 ```python
-from scripts.flame_identity import HyperSwap256
+from scripts.flame_identity import HyperSwap256, LandmarkSmoother
 
 swapper = HyperSwap256("models/hyperswap/hyperswap_1a_256.onnx", pixel_boost=512)
+smoother = LandmarkSmoother(fps=30.0)
+result = swap_face(..., swapper=swapper, landmark_smoother=smoother)
 ```
 
 LivePortrait, SDXL-Turbo, IC-Light and FLAME are optional stages, not face-swap

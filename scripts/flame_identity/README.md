@@ -112,6 +112,18 @@ for plan in per_frame_plans:
 - `velocity` — sürət kompensasiyası (0 = sıçrayışsız, 0.3 = gecikmə azalır),
 - `max_step` — bir kadrda yerdəyişmənin maksimal dəyişməsi (səhv deteksiyaya qarşı).
 
+Birbaşa face-swap üçün (`RetargetPlan` olmadan) `LandmarkSmoother` 5 hizalama
+nöqtəsini One Euro filtri ilə sabitləşdirir: duran üzdə titrəməni kəsir, sürətli
+baş hərəkətində gecikmə yaratmır. `swap_face(..., landmark_smoother=smoother)`
+həm kropu, həm də 68 nöqtəli maskaları eyni rigid delta ilə hərəkət etdirir.
+
+```python
+from scripts.flame_identity import LandmarkSmoother
+
+smoother = LandmarkSmoother(fps=30.0)
+result = swap_face(..., landmark_smoother=smoother)  # video loop
+```
+
 ### İşıq / rəng harmonizasiyası
 
 Swap-dan sonra yapışdırılmış üz mənbə fotosunun ekspozisiyasını gətirir, boyun və

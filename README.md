@@ -108,6 +108,9 @@ The same package now also contains the production-oriented pieces:
   micro-texture while keeping swapped colour and lighting.
 - **SDXL-Turbo preset** — `SDXLTurboRefiner` wraps a 4-step, `strength=0.18`
   img2img pass for 512px face crops.
+- **High-angle 68-point landmarks** — `HRFFA68LandmarkProvider` runs
+  PINTO0309's HRFFA whole-head aligner (yaw ±90°, pitch beyond ±85°, full 360°
+  roll) and replaces the detector's frontal 68-point map when selected.
 
 `swap_face(..., source_images=[left, right], face_parser=parser, refiner=refiner)`
 wires the first batch into the existing swap path without changing old callers.
@@ -127,6 +130,55 @@ result = swap_face(
 python -m scripts.flame_identity.demo --output-dir demo_out --strength 0.8
 python -m pytest tests -q
 ```
+
+## High-angle landmarks: HRFFA (optional)
+
+The detector's own 68-point regressor is frontal-face oriented, so it drifts on
+profile views, looking-up / looking-down shots and rolled heads. `HRFFA` is a
+whole-head aligner trained for exactly those poses. It is exposed as a
+**landmark backend** in the UI ("68 nöqtəli landmark / kəskin bucaqlar") and as
+`HRFFA68LandmarkProvider` in the library:
+
+```python
+from scripts.flame_identity.extractors import HRFFA68LandmarkProvider
+
+provider = HRFFA68LandmarkProvider(
+    "models/hrffa/hrffa_vitt_ibug68_1x3x256x256.onnx",
+    providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+)
+result = swap_face(
+    source, target,
+    swapper=my_swapper,
+    landmark_provider=provider,   # overrides the detector's native 68 points
+)
+```
+
+The selected provider is used by the mouth lock, parser masks, FLAME geometry
+and every refiner that needs 68 points. Its `prefer_over_native = True` flag is
+what makes the swap override `landmark_3d_68`; the default InsightFace /
+FaceFusion providers keep the fast native path.
+
+| UI value | Model | Size | WFLW pose NME ↓ | CPU ms ↓ |
+|---|---|---:|---:|---:|
+| `hrffa_vitt_256` (recommended) | ViT-T @256 | 34 MB | 5.64 | 12.4 |
+| `hrffa_vitl_320` (max quality) | ViT-L @320 teacher | 1.17 GB | 2.54 | 520 |
+| `hrffa_hg0_256` (fast) | HGNetV2-B0 @256 | 6.6 MB | 9.53 | 5.2 |
+| `hrffa_vitt_096` (fastest) | ViT-T @96 | 34 MB | 8.65 | 4.6 |
+
+`vitt-256` is the best quality/speed trade-off and is the default choice when
+the option is enabled. `vitl-320` is downloaded only when explicitly selected.
+Weights come from the
+[`weights` release](https://github.com/PINTO0309/High-Angle_Robust_Fast_FaceAlignment/releases/tag/weights)
+and are cached under `models/hrffa/` on the Modal volume. The repository code is
+MIT; the derived weights follow the upstream DINOv3 / DEIMv2 terms.
+
+The provider receives the detected **face** box and expands it to an
+approximate whole-head square (training uses a head crop with a 5% margin). If
+a dedicated head detector is available, pass `head_bbox=` to `predict()` for the
+exact training geometry. Face detection still uses the existing hard-angle
+mirror/rotation fallback; HRFFA improves the landmarks, not the initial box.
+The A1111 REST endpoint `/roop/image` also accepts
+`landmark_model=<absolute path or file under models/roop>`.
 
 ## Private Modal demo
 

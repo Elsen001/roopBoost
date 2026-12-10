@@ -214,7 +214,7 @@ def _map_face(face, transform, *, mirrored_width=None, note=None):
             np.float32
         )
 
-    for name in ("landmark_2d_106", "landmark_3d_68"):
+    for name in ("landmark_2d_106", "landmark_3d_68", "_roopboost_landmark_68"):
         if isinstance(mapped, dict):
             mapped.pop(name, None)
         elif hasattr(mapped, name):
@@ -376,21 +376,16 @@ def _fuse_source_faces(source_faces: Sequence[Any]) -> Any:
 def _face_points(face: Any) -> np.ndarray:
     """Best available landmark set for a detected insightface face.
 
-    A detector-native 68 point map wins, then the iBUG-68 prediction attached by
-    the configured landmark provider.  ``buffalo_l`` ships a ``landmark_2d_106``
-    map, not 68; returning it as if it were 68 made every ``requires_68``
-    refiner and the mouth lock silently skip, while the ``106`` indices were
-    still fed to 68-only mask code.
+    An explicitly attached provider output wins, then a detector-native 68
+    point map, then the remaining fallbacks.  Selection order matters: a
+    high-angle provider (HRFFA) is attached even when ``landmark_3d_68`` exists,
+    so its points must feed the mouth lock and masks.  ``buffalo_l`` ships a
+    ``landmark_2d_106`` map, not 68; returning it as if it were 68 made every
+    ``requires_68`` refiner and the mouth lock silently skip.
     """
-    # A detector-native 68-point map is the most accurate signal when present.
-    for attribute in ("landmark_3d_68", "landmark_2d_68"):
-        points = getattr(face, attribute, None)
-        if points is not None:
-            array = np.asarray(points, dtype=np.float64)
-            if array.ndim == 2 and array.shape[0] >= 3 and array.shape[1] >= 2:
-                return array[:, :2]
-
-    # Otherwise use the iBUG prediction attached by the landmark provider.
+    # An explicitly selected provider (e.g. HRFFA for high-angle faces) must win
+    # over the detector's native 68-point map; otherwise the whole-head points
+    # would be attached but never used by the mouth lock / masks.
     points = getattr(face, "_roopboost_landmark_68", None)
     if points is None and hasattr(face, "get"):
         points = face.get("_roopboost_landmark_68")
@@ -398,6 +393,14 @@ def _face_points(face: Any) -> np.ndarray:
         array = np.asarray(points, dtype=np.float64)
         if array.shape == (68, 2):
             return array
+
+    # A detector-native 68-point map is the next best signal when present.
+    for attribute in ("landmark_3d_68", "landmark_2d_68"):
+        points = getattr(face, attribute, None)
+        if points is not None:
+            array = np.asarray(points, dtype=np.float64)
+            if array.ndim == 2 and array.shape[0] >= 3 and array.shape[1] >= 2:
+                return array[:, :2]
 
     points = getattr(face, "landmark_2d_106", None)
     if points is not None:
@@ -444,16 +447,22 @@ def _attach_predicted_landmarks(
     """Attach real 68 iBUG points to ``face`` in place.
 
     A detector that ships ``landmark_3d_68`` (insightface buffalo_l's
-    ``1k3d68.onnx``) already measured the points from pixels, so the provider is
-    not run at all.  Only when the detector has no 68-point map do we fall back
-    to the configured provider; providers that need the frame (the real
-    ``landmark_3d_68`` network) receive ``image_bgr`` and the face bbox.
+    ``1k3d68.onnx``) already measured the points from pixels, so the default
+    providers are not run at all.  A provider with ``prefer_over_native=True``
+    (HRFFA) deliberately runs anyway and replaces them.  Providers that need
+    the frame receive ``image_bgr`` and the face bbox.
     """
     if face is None:
         return face
-    if _native_landmarks_68(face) is not None:
-        return face
     if landmark_provider is None:
+        return face
+    # The default providers only fill a missing map.  A provider that explicitly
+    # asks to replace the detector output (HRFFA's high-angle model) must run
+    # even when ``landmark_3d_68`` is already present.
+    if (
+        _native_landmarks_68(face) is not None
+        and not getattr(landmark_provider, "prefer_over_native", False)
+    ):
         return face
 
     keypoints = getattr(face, "kps", None)

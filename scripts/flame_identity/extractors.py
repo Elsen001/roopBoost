@@ -340,6 +340,283 @@ class InsightFace68LandmarkProvider:
         return validate_landmarks(prediction[:, :2])
 
 
+class HRFFA68LandmarkProvider:
+    """High-angle 68-point landmarks from PINTO0309/HRFFA (ONNX).
+
+    HRFFA is trained on *whole-head* crops and stays accurate on profile views
+    (yaw up to ±90°), extreme pitch (beyond ±85°) and full 360° roll.  The
+    swapper's normal 68-point regressor is trained on frontal faces, so it
+    drifts exactly where this provider helps.  ``prefer_over_native`` makes the
+    swapper run this model even when the detector already attached
+    ``landmark_3d_68`` -- otherwise the whole-head points would be ignored.
+
+    ONNX contract (see the HRFFA README):
+
+    * input ``images`` float32 ``[N, 3, S, S]``, RGB;
+    * output ``points`` float32 ``[N, 68, 2]`` in crop-relative ``[0, 1]``;
+    * output ``vis_logits`` float32 ``[N, 68, 3]`` (outside / occluded / visible).
+
+    The model was trained on a square head crop with a 5% margin.  This provider
+    receives the detector's *face* box, expands it to an approximate head box
+    and then applies the same square crop.  A caller that has a real head box
+    can pass ``head_bbox=`` instead of ``bbox=``.
+    """
+
+    #: The detector's own 68 points must not win over this explicitly selected
+    #: model.  ``swapper._attach_predicted_landmarks`` and ``_face_points`` honour
+    #: this flag.
+    prefer_over_native = True
+
+    _INPUT_NORMS = {
+        "imagenet": ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
+        "center05": ((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
+    }
+
+    def __init__(
+        self,
+        model_path: Optional[str | Path] = None,
+        *,
+        session: Any = None,
+        providers: Optional[Sequence[str]] = None,
+        input_size: Optional[int] = None,
+        input_norm: str = "auto",
+        crop_pad: float = 0.05,
+        head_scale: float = 1.60,
+        head_lift: float = 0.10,
+        color_order: str = "bgr",
+    ) -> None:
+        if model_path is None and session is None:
+            raise ValueError("pass model_path or an ONNX session")
+        if input_norm not in ("auto", "imagenet", "center05"):
+            raise ValueError(
+                "input_norm must be 'auto', 'imagenet' or 'center05'"
+            )
+        if color_order not in ("rgb", "bgr"):
+            raise ValueError("color_order must be 'rgb' or 'bgr'")
+        if crop_pad < 0.0:
+            raise ValueError("crop_pad must be non-negative")
+        if head_scale <= 1.0:
+            raise ValueError("head_scale must be greater than 1")
+
+        self.model_path = Path(model_path).expanduser() if model_path else None
+        self._session = session
+        self.providers = list(providers) if providers else None
+        self.input_size = int(input_size) if input_size is not None else None
+        self.crop_pad = float(crop_pad)
+        self.head_scale = float(head_scale)
+        self.head_lift = float(head_lift)
+        self.color_order = color_order
+        self.last_visibility: Optional[np.ndarray] = None
+        self._input_name: Optional[str] = None
+        self.input_norm = input_norm
+        if self.input_norm == "auto":
+            stem = self.model_path.stem.lower() if self.model_path else ""
+            # Only the vitl teacher uses ImageNet normalization; the vitt/hg0
+            # students use center05 (the README's infer_input_norm rule).
+            self.input_norm = "imagenet" if "vitl" in stem else "center05"
+
+    # -- model / session ----------------------------------------------------
+    def _ensure_session(self) -> Any:
+        if self._session is not None:
+            return self._session
+        if self.model_path is None or not self.model_path.is_file():
+            raise LandmarksUnavailable(
+                f"HRFFA model not found: {self.model_path}"
+            )
+        try:
+            import onnxruntime
+        except ImportError as exc:  # pragma: no cover - environment dependent
+            raise LandmarksUnavailable(
+                "onnxruntime is required for HRFFA68LandmarkProvider"
+            ) from exc
+        self._session = onnxruntime.InferenceSession(
+            str(self.model_path),
+            providers=self.providers or resolve_providers(),
+        )
+        return self._session
+
+    def _resolve_input_size(self) -> int:
+        if self.input_size is not None:
+            return self.input_size
+        session = self._ensure_session()
+        try:
+            shape = session.get_inputs()[0].shape
+        except Exception:  # pragma: no cover - exotic / injected sessions
+            shape = None
+        size = None
+        if shape is not None and len(shape) == 4:
+            height, width = shape[2], shape[3]
+            if (
+                isinstance(height, (int, np.integer))
+                and isinstance(width, (int, np.integer))
+                and int(height) == int(width)
+            ):
+                size = int(height)
+        if size is None or size <= 0:
+            size = 256
+        self.input_size = size
+        return size
+
+    def _resolve_input_name(self) -> str:
+        if self._input_name is not None:
+            return self._input_name
+        session = self._ensure_session()
+        try:
+            self._input_name = session.get_inputs()[0].name
+        except Exception:  # pragma: no cover - injected fake sessions
+            self._input_name = "images"
+        return self._input_name
+
+    # -- crop / inference ---------------------------------------------------
+    def _head_box(
+        self, bbox: Sequence[float], points5: Optional[Sequence[Sequence[float]]]
+    ) -> np.ndarray:
+        """Expand a tight face box into an approximate whole-head box."""
+        box = np.asarray(bbox, dtype=np.float64).reshape(-1)
+        if box.size < 4:
+            if points5 is None:
+                raise LandmarksUnavailable(
+                    "HRFFA needs an image and a face/head bbox"
+                )
+            points = np.asarray(points5, dtype=np.float64).reshape(-1, 2)
+            x1, y1 = points.min(axis=0)
+            x2, y2 = points.max(axis=0)
+            # Enough margin for the forehead and the jaw when only keypoints
+            # are available.
+            pad_x = max((x2 - x1) * 0.35, 8.0)
+            pad_y = max((y2 - y1) * 0.35, 8.0)
+            box = np.array(
+                [x1 - pad_x, y1 - pad_y, x2 + pad_x, y2 + pad_y],
+                dtype=np.float64,
+            )
+        if not np.all(np.isfinite(box[:4])):
+            raise LandmarksUnavailable(f"invalid HRFFA crop box: {box[:4]}")
+        x1, x2 = sorted((float(box[0]), float(box[2])))
+        y1, y2 = sorted((float(box[1]), float(box[3])))
+        width = max(x2 - x1, 1.0)
+        height = max(y2 - y1, 1.0)
+        side = max(width, height) * self.head_scale
+        centre_x = (float(x1) + float(x2)) * 0.5
+        # A face box usually starts at the eyebrows; lift the crop so the
+        # forehead / hairline stays inside the square.
+        centre_y = (float(y1) + float(y2)) * 0.5 - self.head_lift * height
+        half = side * 0.5
+        return np.array(
+            [centre_x - half, centre_y - half, centre_x + half, centre_y + half],
+            dtype=np.float64,
+        )
+
+    def _crop_transform(self, box: Sequence[float], out_size: int) -> np.ndarray:
+        """Image -> square head-crop affine, matching HRFFA training."""
+        x1, y1, x2, y2 = np.asarray(box, dtype=np.float64).reshape(-1)[:4]
+        centre_x = (x1 + x2) * 0.5
+        centre_y = (y1 + y2) * 0.5
+        side = max(x2 - x1, y2 - y1) * (1.0 + 2.0 * self.crop_pad)
+        scale = float(out_size) / max(float(side), 1e-9)
+        half = float(out_size) * 0.5
+        return np.array(
+            [
+                [scale, 0.0, half - scale * centre_x],
+                [0.0, scale, half - scale * centre_y],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+
+    def predict(
+        self,
+        points5: Optional[Sequence[Sequence[float]]] = None,
+        *,
+        image: Optional[np.ndarray] = None,
+        bbox: Optional[Sequence[float]] = None,
+        head_bbox: Optional[Sequence[float]] = None,
+    ) -> np.ndarray:
+        """Return 68 iBUG points in image pixels for one head.
+
+        ``image`` is BGR by default (the swapper's internal order); pass
+        ``color_order="rgb"`` if your caller already has RGB.  ``bbox`` is the
+        detector's face box; ``head_bbox`` overrides the face->head expansion.
+        """
+        if image is None:
+            raise LandmarksUnavailable(
+                "HRFFA needs image= (the frame the face was detected on)"
+            )
+        frame = np.asarray(image)
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            raise LandmarksUnavailable(
+                f"expected an HxWx3 image, got {frame.shape}"
+            )
+        if frame.dtype != np.uint8:
+            frame = np.clip(frame, 0.0, 255.0).astype(np.uint8)
+
+        box = self._head_box(
+            head_bbox if head_bbox is not None else bbox, points5
+        )
+        out_size = self._resolve_input_size()
+        transform = self._crop_transform(box, out_size)
+        crop = cv2.warpPerspective(
+            frame,
+            transform,
+            (out_size, out_size),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        if self.color_order == "bgr":
+            crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+
+        mean, std = self._INPUT_NORMS[self.input_norm]
+        blob = crop.astype(np.float32) / 255.0
+        blob = (blob - np.asarray(mean, dtype=np.float32).reshape(1, 1, 3)) / (
+            np.asarray(std, dtype=np.float32).reshape(1, 1, 3)
+        )
+        blob = np.ascontiguousarray(
+            np.transpose(blob, (2, 0, 1))[None], dtype=np.float32
+        )
+
+        session = self._ensure_session()
+        input_name = self._resolve_input_name()
+        try:
+            outputs = session.run(
+                ["points", "vis_logits"], {input_name: blob}
+            )
+        except Exception:
+            # Some exported / injected sessions only accept ``None``.  The
+            # HRFFA graph puts points first, vis_logits second.
+            outputs = session.run(None, {input_name: blob})
+        if not outputs:
+            raise LandmarksUnavailable("HRFFA returned no outputs")
+
+        points = np.asarray(outputs[0], dtype=np.float32)
+        if points.ndim == 3 and points.shape[0] == 1:
+            points = points[0]
+        if points.shape != (68, 2):
+            raise LandmarksUnavailable(
+                f"HRFFA model returned unsupported points shape {points.shape}; "
+                "this provider needs the ibug68 export"
+            )
+        if len(outputs) > 1:
+            visibility = np.asarray(outputs[1])
+            if visibility.ndim == 3 and visibility.shape[0] == 1:
+                visibility = visibility[0]
+            if visibility.shape[:1] == (68,):
+                self.last_visibility = visibility.argmax(axis=-1).astype(np.int64)
+
+        crop_xy = points.astype(np.float64) * float(out_size)
+        scale = float(transform[0, 0])
+        image_xy = np.empty_like(crop_xy)
+        image_xy[:, 0] = (crop_xy[:, 0] - transform[0, 2]) / scale
+        image_xy[:, 1] = (crop_xy[:, 1] - transform[1, 2]) / scale
+        if not np.all(np.isfinite(image_xy)):
+            raise LandmarksUnavailable("HRFFA produced non-finite landmarks")
+        try:
+            return validate_landmarks(image_xy)
+        except ValueError as exc:
+            raise LandmarksUnavailable(
+                f"HRFFA produced invalid landmarks: {exc}"
+            ) from exc
+
+
 class ArrayEmbeddingProvider:
     """Static embedding, useful for tests and pre-computed galleries."""
 
@@ -623,6 +900,7 @@ def _unit(vector: np.ndarray) -> np.ndarray:
 
 _PROVIDERS: Dict[str, type] = {
     "insightface": InsightFaceProvider,
+    "hrffa": HRFFA68LandmarkProvider,
     "array": ArrayProvider,
     "json": JsonProvider,
     "callable": CallableProvider,
@@ -649,6 +927,8 @@ def get_provider(name: str = "insightface", **kwargs: Any) -> LandmarkProvider:
         return JsonProvider(kwargs["path"])
     if name == "callable":
         return CallableProvider(kwargs["fn"])
+    if name == "hrffa":
+        return HRFFA68LandmarkProvider(**kwargs)
     return InsightFaceProvider(**kwargs)
 
 

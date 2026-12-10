@@ -145,9 +145,38 @@ pipeline) qoşulur. Modul özü model daşımır və piksel uydurmur.
 
 - `numpy`, `opencv-python`, `Pillow` — artıq layihənin asılılıqlarındadır.
 - `insightface` — yalnız avtomatik landmark detection üçün (opsional).
+- `onnxruntime` — HRFFA / FaceFusion / AdaFace ONNX provider-ləri üçün (opsional).
 - FLAME modeli — yalnız 3D identity yolu üçün (opsional): `flame2020.npz`.
 
 Heç bir ağır ML framework tələb olunmur; bütün riyaziyyat numpy-dir.
+
+### Kəskin bucaqlar üçün HRFFA (opsional)
+
+Adi 68-nöqtə regressor frontal üzlər üçün öyrədilib; profil, yuxarı/aşağı baxış
+və fırlanmış başda nöqtələr sürüşür. `HRFFA68LandmarkProvider`
+[PINTO0309/HRFFA](https://github.com/PINTO0309/High-Angle_Robust_Fast_FaceAlignment)
+ONNX modelini işlədir: yaw ±90°, pitch ±85°-dən kənar, roll 360°. Model bütöv
+**baş** crop-u gözləyir; provider detektorun üz bbox-ını təqribi baş bbox-ına
+genişləndirir və nəticəni şəkil koordinatlarına qaytarır.
+
+```python
+from scripts.flame_identity.extractors import HRFFA68LandmarkProvider
+
+provider = HRFFA68LandmarkProvider(
+    "models/hrffa/hrffa_vitt_ibug68_1x3x256x256.onnx",
+)
+points68 = provider.predict(
+    face.kps, image=frame_bgr, bbox=face.bbox
+)
+```
+
+`prefer_over_native = True` sayəsində `swap_face(..., landmark_provider=provider)`
+detektorun `landmark_3d_68` nəticəsini əvəz edir; ağız kilidi, parser maskaları
+və FLAME həndəsəsi də bu nöqtələri istifadə edir. Tövsiyə olunan model
+`hrffa_vitt_256` (34 MB, WFLW pose NME 5.64); maksimum dəqiqlik üçün
+`hrffa_vitl_320` (1.17 GB, 2.54), sürət üçün `hrffa_hg0_256` (6.6 MB, 9.53).
+Çəkilər repo-nun `weights` release-indən gəlir; kod MIT, törəmə çəkilər
+DINOv3/DEIMv2 şərtlərinə tabedir.
 
 ## İstifadə
 

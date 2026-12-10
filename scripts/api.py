@@ -45,6 +45,7 @@ def roop_api(_: gr.Blocks, app: FastAPI):
         model: str = Body("inswapper_128.onnx",title="model"),
         source_images: list[str] = Body([],title="additional source views (2-4)"),
         face_parser_model: str = Body("",title="face_parser.onnx path"),
+        landmark_model: str = Body("",title="HRFFA ONNX path (high-angle 68-point landmarks)"),
         include_lips: bool = Body(True,title="swap lips"),
         include_neck: bool = Body(False,title="swap neck"),
         camera_match: bool = Body(False,title="clone target camera blur/grain"),
@@ -76,6 +77,23 @@ def roop_api(_: gr.Blocks, app: FastAPI):
                 )
             parser = OnnxFaceParser(parser_path)
 
+        landmark_provider = None
+        if landmark_model:
+            from scripts.flame_identity.extractors import (
+                HRFFA68LandmarkProvider,
+            )
+
+            landmark_path = landmark_model
+            if not os.path.isabs(landmark_path):
+                landmark_path = os.path.join(
+                    os.path.abspath(os.path.dirname(__file__)),
+                    "..",
+                    "models",
+                    "roop",
+                    landmark_path,
+                )
+            landmark_provider = HRFFA68LandmarkProvider(landmark_path)
+
         refiners = []
         if camera_match:
             from scripts.flame_identity.camera import CameraMatcher
@@ -104,6 +122,7 @@ def roop_api(_: gr.Blocks, app: FastAPI):
             up_options,
             source_images=extra_sources,
             face_parser=parser,
+            landmark_provider=landmark_provider,
             refiner=refiners or None,
             seam_blender=seam_blender,
             include_lips=include_lips,

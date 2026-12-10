@@ -45,6 +45,82 @@ ICLIGHT_FILE = "iclight_sd15_fc.safetensors"
 ICLIGHT_BASE_REPO = "stable-diffusion-v1-5/stable-diffusion-v1-5"
 ICLIGHT_BASE_REVISION = "451f4fe16113bff5a5d2269ed5ad43b0592e9a14"
 
+# PINTO0309/HRFFA: high-angle robust 68-point face alignment.  The models are
+# trained on whole-head crops (360° roll, ±90° yaw, extreme pitch) and are a
+# drop-in replacement for the detector's frontal 68-point regressor.
+# Code: MIT.  Weights: see the repository's weights release / licence notes.
+HRFFA_RELEASE_URL = (
+    "https://github.com/PINTO0309/High-Angle_Robust_Fast_FaceAlignment/"
+    "releases/download/weights"
+)
+HRFFA_MODELS = {
+    # Best student accuracy (WFLW pose NME 5.64) at 12.4 ms CPU / 34 MB.
+    "hrffa_vitt_256": {
+        "file": "hrffa_vitt_ibug68_1x3x256x256.onnx",
+        "input_size": 256,
+        "input_norm": "center05",
+    },
+    # Teacher: highest accuracy (pose NME 2.54) but 1.17 GB / 520 ms CPU.
+    "hrffa_vitl_320": {
+        "file": "hrffa_vitl_ibug68_1x3x320x320.onnx",
+        "input_size": 320,
+        "input_norm": "imagenet",
+    },
+    # Light CNN student: 6.6 MB / 5.2 ms CPU, lower accuracy.
+    "hrffa_hg0_256": {
+        "file": "hrffa_hg0_ibug68_1x3x256x256.onnx",
+        "input_size": 256,
+        "input_norm": "center05",
+    },
+    # 96px ViT student: 4.6 ms CPU, noticeably weaker on motion blur.
+    "hrffa_vitt_096": {
+        "file": "hrffa_vitt_ibug68_1x3x96x96.onnx",
+        "input_size": 96,
+        "input_norm": "center05",
+    },
+}
+# Keep the first-use/cold-start download small; the 1.17 GB teacher is fetched
+# only when the user explicitly selects it.
+HRFFA_PREFETCH = ("hrffa_vitt_256", "hrffa_hg0_256", "hrffa_vitt_096")
+
+
+def _hrffa_asset_path(root, model_key):
+    info = HRFFA_MODELS[model_key]
+    return Path(root) / "hrffa" / info["file"]
+
+
+def _download_hrffa_asset(root, model_key):
+    """Download one HRFFA ONNX file from the GitHub ``weights`` release."""
+    target = _hrffa_asset_path(root, model_key)
+    if target.is_file() and target.stat().st_size > 1_000_000:
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    info = HRFFA_MODELS[model_key]
+    url = f"{HRFFA_RELEASE_URL}/{info['file']}"
+    temporary = target.with_name(target.name + ".part")
+    temporary.unlink(missing_ok=True)
+    print(f"[hrffa] downloading {url}", flush=True)
+    subprocess.run(
+        [
+            "curl",
+            "-L",
+            "--fail",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--connect-timeout",
+            "30",
+            "-o",
+            str(temporary),
+            url,
+        ],
+        check=True,
+    )
+    temporary.replace(target)
+    print(f"[hrffa] cached {target} ({target.stat().st_size / 1e6:.1f} MB)", flush=True)
+    return target
+
 app = modal.App("roopboost-private")
 model_volume = modal.Volume.from_name(
     "roopboost-models", create_if_missing=True
@@ -148,6 +224,7 @@ def web_app():
     from scripts.flame_identity.extractors import (
         AdaFaceEmbeddingProvider,
         FaceFusion68LandmarkProvider,
+        HRFFA68LandmarkProvider,
         InsightFace68LandmarkProvider,
     )
     from scripts.flame_identity.flame import (
@@ -179,7 +256,7 @@ def web_app():
     model_root.mkdir(parents=True, exist_ok=True)
     model_load_lock = threading.RLock()
     hyperswap_models = {}
-    landmark_provider = None
+    landmark_providers = {}
     liveportrait_refiner = None
     sdxl_refiner = None
     adaface_provider = None
@@ -216,61 +293,101 @@ def web_app():
                 )
             return hyperswap_models[model_name]
 
-    def get_landmark_provider():
-        nonlocal landmark_provider
+    def get_landmark_provider(backend="auto"):
+        """Return the selected 68-point detector (cached per backend).
+
+        ``auto`` keeps the existing InsightFace 1k3d68 / FaceFusion FAN path.
+        Every ``hrffa_*`` value downloads the matching HRFFA ONNX graph into the
+        persistent volume on first use and returns a provider that replaces the
+        detector's frontal landmarks for high-angle faces.
+        """
+        backend = str(backend or "auto")
         with model_load_lock:
-            if landmark_provider is None:
-                from insightface.utils import ensure_available
+            if backend in landmark_providers:
+                return landmark_providers[backend]
 
-                root = os.environ.get("INSIGHTFACE_HOME") or "~/.insightface"
-                # Download (and cache on the volume) the standard insightface
-                # pack, then use its real ``landmark_3d_68`` network.  The old
-                # ``fan_68_5`` model only *regresses* 68 points from five
-                # keypoints, which left a systematic offset in every mask and
-                # in the mouth lock.
-                model_dir = Path(ensure_available("models", "buffalo_l", root=root))
+            if backend in HRFFA_MODELS:
+                path = _download_hrffa_asset(model_root, backend)
                 model_volume.commit()
-                model_path = model_dir / "1k3d68.onnx"
-                if model_path.is_file():
-                    landmark_provider = InsightFace68LandmarkProvider(
-                        model_path=model_path,
-                        providers=resolve_providers(),
-                    )
-                else:
-                    # Extremely old packs may lack the 3D landmark model; keep
-                    # the five-point regressor so the pipeline still runs.
-                    from huggingface_hub import hf_hub_download
+                info = HRFFA_MODELS[backend]
+                landmark_providers[backend] = HRFFA68LandmarkProvider(
+                    model_path=path,
+                    providers=resolve_providers(),
+                    input_size=int(info["input_size"]),
+                    input_norm=str(info["input_norm"]),
+                )
+                print(
+                    f"[landmarks] using {backend} ({path.name}) for 68 points",
+                    flush=True,
+                )
+                return landmark_providers[backend]
 
-                    fan_path = hf_hub_download(
-                        repo_id=LANDMARK_REPO,
-                        filename="fan_68_5.onnx",
-                        revision=LANDMARK_REVISION,
-                        local_dir=str(model_root / "landmarks"),
-                    )
-                    model_volume.commit()
-                    print(
-                        "[landmarks] 1k3d68.onnx missing from buffalo_l; "
-                        "falling back to the five-point FAN regressor",
-                        flush=True,
-                    )
-                    landmark_provider = FaceFusion68LandmarkProvider(
-                        model_path=fan_path,
-                        providers=resolve_providers(),
-                    )
-            return landmark_provider
+            if backend != "auto":
+                print(
+                    f"[landmarks] unknown backend {backend!r}; using auto",
+                    flush=True,
+                )
+                backend = "auto"
+                if backend in landmark_providers:
+                    return landmark_providers[backend]
 
-    def landmark_68(face, image_bgr):
+            from insightface.utils import ensure_available
+
+            root = os.environ.get("INSIGHTFACE_HOME") or "~/.insightface"
+            # Download (and cache on the volume) the standard insightface
+            # pack, then use its real ``landmark_3d_68`` network.  The old
+            # ``fan_68_5`` model only *regresses* 68 points from five
+            # keypoints, which left a systematic offset in every mask and
+            # in the mouth lock.
+            model_dir = Path(ensure_available("models", "buffalo_l", root=root))
+            model_volume.commit()
+            model_path = model_dir / "1k3d68.onnx"
+            if model_path.is_file():
+                landmark_providers["auto"] = InsightFace68LandmarkProvider(
+                    model_path=model_path,
+                    providers=resolve_providers(),
+                )
+            else:
+                # Extremely old packs may lack the 3D landmark model; keep
+                # the five-point regressor so the pipeline still runs.
+                from huggingface_hub import hf_hub_download
+
+                fan_path = hf_hub_download(
+                    repo_id=LANDMARK_REPO,
+                    filename="fan_68_5.onnx",
+                    revision=LANDMARK_REVISION,
+                    local_dir=str(model_root / "landmarks"),
+                )
+                model_volume.commit()
+                print(
+                    "[landmarks] 1k3d68.onnx missing from buffalo_l; "
+                    "falling back to the five-point FAN regressor",
+                    flush=True,
+                )
+                landmark_providers["auto"] = FaceFusion68LandmarkProvider(
+                    model_path=fan_path,
+                    providers=resolve_providers(),
+                )
+            return landmark_providers["auto"]
+
+    def landmark_68(face, image_bgr, backend="auto"):
         """Real 68-point landmarks for one detected face.
 
-        Prefer the detector's own ``landmark_3d_68``; only run the provider when
-        the frame does not already carry measured 68 points.
+        Prefer the detector's own ``landmark_3d_68`` unless the selected
+        provider explicitly overrides it (HRFFA).  This keeps the default path
+        fast and makes the high-angle choice effective.
         """
-        native = getattr(face, "landmark_3d_68", None)
-        if native is not None:
-            array = np.asarray(native)
-            if array.ndim == 2 and array.shape[0] == 68:
-                return array[:, :2]
-        provider = get_landmark_provider()
+        backend = str(backend or "auto")
+        # Avoid loading/downloading the auto provider when the detector already
+        # has native 68 points.  HRFFA is the only backend that deliberately
+        # overrides them, so it must always run.
+        if backend not in HRFFA_MODELS:
+            native = getattr(face, "landmark_3d_68", None)
+            if native is not None:
+                array = np.asarray(native)
+                if array.ndim == 2 and array.shape[0] == 68:
+                    return array[:, :2]
+        provider = get_landmark_provider(backend)
         try:
             return provider.predict(
                 face.kps,
@@ -591,6 +708,7 @@ def web_app():
         source_3,
         source_4,
         face_index,
+        landmark_backend,
         camera_match,
         relight,
         blend_seams,
@@ -621,7 +739,9 @@ def web_app():
             if target_face is None:
                 raise gr.Error("FLAME həndəsəsi üçün hədəf üz tapılmadı.")
             target_points = landmark_68(
-                target_face, _face_detection_array(target)
+                target_face,
+                _face_detection_array(target),
+                backend=landmark_backend,
             )
             warped_rgb, _ = retarget_image_to_flame(
                 np.asarray(target.convert("RGB")),
@@ -653,7 +773,7 @@ def web_app():
             face_parser=get_face_parser() if occlusion else None,
             refiner=refiners,
             seam_blender=seam_blender,
-            landmark_provider=get_landmark_provider(),
+            landmark_provider=get_landmark_provider(landmark_backend),
             include_lips=bool(swap_mouth),
             # Mouth *expression* is always protected (open lips + teeth come
             # from the target).  ``swap_mouth`` only decides whether the lips
@@ -678,6 +798,7 @@ def web_app():
         source_3,
         source_4,
         face_index,
+        landmark_backend,
         camera_match,
         relight,
         blend_seams,
@@ -732,7 +853,7 @@ def web_app():
                 temporal_stability,
             )
             swapper = get_hyperswap(model_name)
-            landmark_provider = get_landmark_provider()
+            landmark_provider = get_landmark_provider(landmark_backend)
             parser = get_face_parser() if occlusion else None
             flame = None
             fit = None
@@ -774,7 +895,9 @@ def web_app():
                                 frame, int(face_index)
                             )
                             if target_face is not None:
-                                target_points = landmark_68(target_face, frame)
+                                target_points = landmark_68(
+                                    target_face, frame, backend=landmark_backend
+                                )
                                 warped_rgb, _ = retarget_image_to_flame(
                                     cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
                                     target_points,
@@ -907,6 +1030,33 @@ def web_app():
                 ),
                 value=False,
             )
+        with gr.Accordion("68 nöqtəli landmark / kəskin bucaqlar", open=False):
+            landmark_backend = gr.Dropdown(
+                choices=[
+                    (
+                        "Avtomatik — InsightFace 1k3d68 / FaceFusion FAN",
+                        "auto",
+                    ),
+                    (
+                        "HRFFA ViT-T 256 — kəskin bucaqlar (34 MB, tövsiyə)",
+                        "hrffa_vitt_256",
+                    ),
+                    (
+                        "HRFFA ViT-L 320 — maksimum dəqiqlik (1.2 GB)",
+                        "hrffa_vitl_320",
+                    ),
+                    (
+                        "HRFFA HGNetV2 256 — sürətli (6.6 MB)",
+                        "hrffa_hg0_256",
+                    ),
+                    (
+                        "HRFFA ViT-T 96 — ən sürətli (34 MB)",
+                        "hrffa_vitt_096",
+                    ),
+                ],
+                value="auto",
+                label="68 nöqtəli üz landmark modeli",
+            )
         with gr.Accordion("Əlavə GPU modelləri (ilk istifadədə yüklənir)", open=False):
             with gr.Row():
                 liveportrait = gr.Checkbox(
@@ -967,6 +1117,7 @@ def web_app():
                         source_3,
                         source_4,
                         face_index,
+                        landmark_backend,
                         camera_match,
                         relight,
                         blend_seams,
@@ -1007,6 +1158,7 @@ def web_app():
                         source_3,
                         source_4,
                         video_face_index,
+                        landmark_backend,
                         camera_match,
                         relight,
                         blend_seams,
@@ -1113,6 +1265,9 @@ def prefetch_assets():
         root / "flame" / "flame2020.npz",
         landmark_embedding_path=root / "flame_landmarks" / FLAME_LANDMARK_FILE,
     )
+
+    for model_key in HRFFA_PREFETCH:
+        _download_hrffa_asset(root, model_key)
 
     from insightface.app import FaceAnalysis
 

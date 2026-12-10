@@ -7,7 +7,9 @@ versiyaya dəyişdiyi üçün bu modul **model-agnostik** bir qat verir:
 * 5 nöqtəli ArcFace hizalaması (256px kanonik kadr),
 * mənbə embeddinginin (və ya mənbə şəklinin) modelə ötürülməsi,
 * çıxışın tərs affin transformasiyası ilə orijinal kadra geri qaytarılması,
-* yumşaq maska ilə yalnız üz bölgəsinin kompozit edilməsi.
+* yumşaq maska ilə yalnız üz bölgəsinin kompozit edilməsi,
+* FaceFusion-style **pixel boost**: 256px modeli 512/768/1024 ölçülü daha böyük
+  hizalı crop-un 256px sub-pixel phase plane-ləri üzərində işlədib birləşdirmə.
 
 Model faylı və ya hazır ONNX sessiyası verilir; heç bir ağırlıq avtomatik
 endirilmir.  Testlərdə ``runner=`` callable-ı ilə model əvəz edilə bilər::
@@ -122,12 +124,20 @@ class HyperSwap256:
     input_names:
         Optional role mapping, e.g. ``{"target": "target", "source": "source"}``.
         Without it the inputs are inferred from their shapes.
+    pixel_boost:
+        Effective crop resolution.  ``256`` = one model run; ``512`` = 2x2
+        sub-pixel phase planes, ``768`` = 3x3 and ``1024`` = 4x4.  The ONNX
+        model stays the 256px graph; larger values trade speed for detail.
     """
 
     model_path: Optional[str | Path] = None
     session: Any = None
     runner: Optional[Callable[..., np.ndarray]] = None
     input_size: int = 256
+    #: FaceFusion-style pixel boost: align the face to a larger crop and run the
+    #: 256px model on its 256px sub-pixel phase planes.  512 = 2x2, 768 = 3x3,
+    #: 1024 = 4x4.  ``256`` keeps the old single-crop path.
+    pixel_boost: int = 256
     embedding_size: int = 512
     #: ``None`` -> :func:`scripts.flame_identity.onnx_providers.onnx_providers`
     #: (GPU varsa CUDA, yoxsa səbəbi loga yazılmaqla CPU).
@@ -149,6 +159,12 @@ class HyperSwap256:
     def __post_init__(self) -> None:
         if self.input_size < 64:
             raise ValueError("input_size must be at least 64")
+        if self.pixel_boost < self.input_size:
+            raise ValueError("pixel_boost must be >= input_size")
+        if self.pixel_boost % self.input_size != 0:
+            raise ValueError("pixel_boost must be a multiple of input_size")
+        if self.pixel_boost > 1024:
+            raise ValueError("pixel_boost above 1024 is not supported")
         if self.color_order not in ("rgb", "bgr"):
             raise ValueError("color_order must be 'rgb' or 'bgr'")
         if self.input_layout not in ("auto", "nchw", "nhwc"):
@@ -170,6 +186,11 @@ class HyperSwap256:
         return self.runner is not None or self.session is not None or (
             self.model_path is not None and self.model_path.is_file()
         )
+
+    @property
+    def pixel_boost_total(self) -> int:
+        """Tiles per side: 1 for 256, 2 for 512, 3 for 768, 4 for 1024."""
+        return int(self.pixel_boost) // int(self.input_size)
 
     def _ensure_session(self) -> Any:
         if self.session is not None:
@@ -371,6 +392,73 @@ class HyperSwap256:
             outputs = session.run(None, feeds)
         return self._postprocess(outputs[0])
 
+    # ------------------------------------------------------------------ #
+    # FaceFusion-style pixel boost: a larger aligned crop is split into
+    # sub-pixel phase planes (512 = 2x2, 768 = 3x3, 1024 = 4x4).  Each plane
+    # is a downsampled whole face, so the 256px model still sees a full face.
+    # ------------------------------------------------------------------ #
+    def _split_pixel_boost(self, crop_rgb: np.ndarray) -> list[np.ndarray]:
+        crop = _as_u8_rgb(crop_rgb)
+        if crop.shape[:2] != (int(self.pixel_boost), int(self.pixel_boost)):
+            crop = cv2.resize(
+                crop,
+                (int(self.pixel_boost), int(self.pixel_boost)),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        total = self.pixel_boost_total
+        model = int(self.input_size)
+        # Same reshape as FaceFusion's implode_pixel_boost: phase planes
+        # (even/even, even/odd, odd/even, odd/odd for a 2x2 boost), not
+        # spatial quadrants.  The model always receives model-sized planes.
+        tiles = crop.reshape(model, total, model, total, 3)
+        tiles = tiles.transpose(1, 3, 0, 2, 4).reshape(
+            total * total, model, model, 3
+        )
+        return [tiles[index] for index in range(total * total)]
+
+    def _merge_pixel_boost(
+        self, tiles: Sequence[np.ndarray]
+    ) -> np.ndarray:
+        total = self.pixel_boost_total
+        model = int(self.input_size)
+        if len(tiles) != total * total:
+            raise ValueError(
+                f"expected {total * total} pixel-boost tiles, got {len(tiles)}"
+            )
+        stacked = np.stack([_as_u8_rgb(tile) for tile in tiles]).reshape(
+            total, total, model, model, 3
+        )
+        merged = stacked.transpose(2, 0, 3, 1, 4).reshape(
+            int(self.pixel_boost), int(self.pixel_boost), 3
+        )
+        return np.ascontiguousarray(merged)
+
+    def run_pixel_boost(
+        self,
+        crop_rgb: np.ndarray,
+        embedding: np.ndarray,
+        *,
+        source_crop_rgb: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Run the 256px graph on every sub-pixel plane of a larger crop."""
+        tiles = self._split_pixel_boost(crop_rgb)
+        source_tiles = (
+            None
+            if source_crop_rgb is None
+            else self._split_pixel_boost(source_crop_rgb)
+        )
+        outputs: list[np.ndarray] = []
+        for index, tile in enumerate(tiles):
+            source_tile = (
+                None if source_tiles is None else source_tiles[index]
+            )
+            outputs.append(
+                self.run_crop(
+                    tile, embedding, source_crop_rgb=source_tile
+                )
+            )
+        return self._merge_pixel_boost(outputs)
+
     def _alignment_points(self, size: Optional[int] = None) -> np.ndarray:
         """Template points for the crop / mask in *aligned* pixel space."""
         resolved = int(self.input_size if size is None else size)
@@ -378,8 +466,8 @@ class HyperSwap256:
             return arcface_128_template(resolved)
         return arcface_template(resolved)
 
-    def _aligned_mask(self) -> np.ndarray:
-        size = int(self.input_size)
+    def _aligned_mask(self, size: Optional[int] = None) -> np.ndarray:
+        size = int(self.pixel_boost if size is None else size)
         mask = np.zeros((size, size), dtype=np.uint8)
         template = self._alignment_points(size)
         centre = template.mean(axis=0)
@@ -410,7 +498,7 @@ class HyperSwap256:
             borderMode=cv2.BORDER_REPLICATE,
         )
         mask = cv2.warpAffine(
-            self._aligned_mask(),
+            self._aligned_mask(self.pixel_boost),
             inverse,
             (width, height),
             flags=cv2.INTER_LINEAR,
@@ -446,7 +534,7 @@ class HyperSwap256:
         crop, matrix = align_face(
             base,
             kps=target_kps,
-            size=int(self.input_size),
+            size=int(self.pixel_boost),
             template=self.alignment_template,
         )
 
@@ -458,11 +546,11 @@ class HyperSwap256:
             source_crop, _ = align_face(
                 source_rgb,
                 kps=_five_points(source_face),
-                size=int(self.input_size),
+                size=int(self.pixel_boost),
                 template=self.alignment_template,
             )
 
-        swapped_crop = self.run_crop(
+        swapped_crop = self.run_pixel_boost(
             crop, embedding, source_crop_rgb=source_crop
         )
         if not self.paste_back:

@@ -200,6 +200,19 @@ the FaceFusion 68-point landmark model are downloaded on first use and cached
 in a persistent Modal Volume. HyperSwap weights are marked ResearchRAIL by
 their source repository; review the model terms before use.
 
+**HyperSwap is a 256px graph; there is no separate public 512 ONNX in the
+FaceFusion 3.3.0 model set.** The UI's **HyperSwap pixel boost** selector
+(256/512/768/1024) uses FaceFusion's sub-pixel phase-plane method: 512 splits
+the larger aligned crop into 2x2 phase planes (4 model runs), 768 into 3x3 and
+1024 into 4x4. 512 is the recommended detail/speed balance; 768 and 1024 are
+much heavier and can show phase-boundary artefacts. Programmatically:
+
+```python
+from scripts.flame_identity import HyperSwap256
+
+swapper = HyperSwap256("models/hyperswap/hyperswap_1a_256.onnx", pixel_boost=512)
+```
+
 LivePortrait, SDXL-Turbo, IC-Light and FLAME are optional stages, not face-swap
 backends, and download their model files only when selected (or ahead of time
 via `prefetch_assets`). AdaFace adds an optional multi-view source-consistency

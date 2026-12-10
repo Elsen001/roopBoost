@@ -15,6 +15,9 @@ HYPERSWAP_MODELS = (
     "hyperswap_1b_256",
     "hyperswap_1c_256",
 )
+# FaceFusion pixel boost: the 256px ONNX graph runs on the sub-pixel phase
+# planes of a larger aligned crop.  512 = 2x2 (4 runs), 768 = 3x3, 1024 = 4x4.
+HYPERSWAP_PIXEL_BOOSTS = (256, 512, 768, 1024)
 LANDMARK_REPO = "facefusion/models-3.0.0"
 LANDMARK_REVISION = "728b9659bd9691bf32cbf7f61af478d94b7ba81e"
 LIVEPORTRAIT_REPO = "KlingTeam/LivePortrait"
@@ -255,7 +258,11 @@ def web_app():
     model_root = Path(MODEL_ROOT)
     model_root.mkdir(parents=True, exist_ok=True)
     model_load_lock = threading.RLock()
+    # (model_name, pixel_boost) -> lightweight adapter
     hyperswap_models = {}
+    # model_name -> shared ONNX session (a 400 MB model must not be reloaded
+    # for every pixel-boost choice)
+    hyperswap_sessions = {}
     landmark_providers = {}
     liveportrait_refiner = None
     sdxl_refiner = None
@@ -273,11 +280,17 @@ def web_app():
     def extra_views(*views):
         return [view for view in views if view is not None]
 
-    def get_hyperswap(model_name):
+    def get_hyperswap(model_name, pixel_boost=256):
         if model_name not in HYPERSWAP_MODELS:
             raise ValueError(f"Unsupported HyperSwap model: {model_name}")
+        pixel_boost = int(pixel_boost)
+        if pixel_boost not in HYPERSWAP_PIXEL_BOOSTS:
+            raise ValueError(f"Unsupported pixel boost: {pixel_boost}")
+        key = (model_name, pixel_boost)
         with model_load_lock:
-            if model_name not in hyperswap_models:
+            if key in hyperswap_models:
+                return hyperswap_models[key]
+            if model_name not in hyperswap_sessions:
                 from huggingface_hub import hf_hub_download
 
                 model_path = hf_hub_download(
@@ -287,11 +300,25 @@ def web_app():
                     local_dir=str(model_root / "hyperswap"),
                 )
                 model_volume.commit()
-                hyperswap_models[model_name] = HyperSwap256(
+                base = HyperSwap256(
                     model_path=model_path,
                     providers=resolve_providers(),
                 )
-            return hyperswap_models[model_name]
+                # Load once and share the ONNX session across pixel-boost
+                # choices; creating one session per boost would duplicate the
+                # ~400 MB model in memory.
+                hyperswap_sessions[model_name] = base._ensure_session()
+            hyperswap_models[key] = HyperSwap256(
+                session=hyperswap_sessions[model_name],
+                pixel_boost=pixel_boost,
+            )
+            if pixel_boost > 256:
+                print(
+                    f"[hyperswap] {model_name} pixel_boost={pixel_boost} "
+                    f"({(pixel_boost // 256) ** 2} phase-plane runs)",
+                    flush=True,
+                )
+            return hyperswap_models[key]
 
     def get_landmark_provider(backend="auto"):
         """Return the selected 68-point detector (cached per backend).
@@ -702,6 +729,7 @@ def web_app():
 
     def swap(
         model_name,
+        pixel_boost,
         source,
         target,
         source_2,
@@ -767,7 +795,7 @@ def web_app():
             source,
             target,
             model=None,
-            swapper=get_hyperswap(model_name),
+            swapper=get_hyperswap(model_name, pixel_boost),
             faces_index={int(face_index)},
             source_face=source_face,
             face_parser=get_face_parser() if occlusion else None,
@@ -792,6 +820,7 @@ def web_app():
 
     def swap_video(
         model_name,
+        pixel_boost,
         source,
         target_video,
         source_2,
@@ -852,7 +881,7 @@ def web_app():
                 iclight,
                 temporal_stability,
             )
-            swapper = get_hyperswap(model_name)
+            swapper = get_hyperswap(model_name, pixel_boost)
             landmark_provider = get_landmark_provider(landmark_backend)
             parser = get_face_parser() if occlusion else None
             flame = None
@@ -1003,11 +1032,22 @@ def web_app():
             "HyperSwap, FAN, AdaFace, BiSeNet, FLAME, IC-Light və SDXL-Turbo "
             "çəkiləri ilk istifadədə endirilir; LivePortrait ayrıca yüklənir."
         )
-        model_name = gr.Dropdown(
-            choices=list(HYPERSWAP_MODELS),
-            value="hyperswap_1a_256",
-            label="Əsas face-swap modeli",
-        )
+        with gr.Row():
+            model_name = gr.Dropdown(
+                choices=list(HYPERSWAP_MODELS),
+                value="hyperswap_1a_256",
+                label="Əsas face-swap modeli",
+            )
+            pixel_boost = gr.Dropdown(
+                choices=[
+                    ("256 × 256 — 1 phase (sürətli)", 256),
+                    ("512 × 512 — 2×2 phase (tövsiyə)", 512),
+                    ("768 × 768 — 3×3 phase (ağır)", 768),
+                    ("1024 × 1024 — 4×4 phase (ən ağır)", 1024),
+                ],
+                value=256,
+                label="HyperSwap pixel boost",
+            )
         source = gr.Image(type="pil", label="Mənbə üz şəkli")
         with gr.Accordion("Əlavə mənbə baxışları (eyni şəxs)", open=False):
             with gr.Row():
@@ -1111,6 +1151,7 @@ def web_app():
                     swap,
                     inputs=[
                         model_name,
+                        pixel_boost,
                         source,
                         target,
                         source_2,
@@ -1152,6 +1193,7 @@ def web_app():
                     swap_video,
                     inputs=[
                         model_name,
+                        pixel_boost,
                         source,
                         target_video,
                         source_2,

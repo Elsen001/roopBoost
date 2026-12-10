@@ -541,6 +541,62 @@ def test_align_face_arcface_128_maps_landmarks_onto_template():
     np.testing.assert_allclose(mapped, arcface_128_template(size), atol=1e-6)
 
 
+def test_hyperswap_pixel_boost_tiles_and_reassembles():
+    """512 boost = 2x2 sub-pixel phase planes (even/odd rows and columns)."""
+    boost = 512
+    crop = np.zeros((boost, boost, 3), dtype=np.uint8)
+    crop[0::2, 0::2] = 10
+    crop[0::2, 1::2] = 20
+    crop[1::2, 0::2] = 30
+    crop[1::2, 1::2] = 40
+    seen = []
+
+    def runner(tile, _vector, _source_crop):
+        value = int(round(float(tile.mean())))
+        seen.append(value)
+        return np.full_like(tile, value + 1)
+
+    swapper = HyperSwap256(runner=runner, input_size=256, pixel_boost=512)
+    output = swapper.run_pixel_boost(
+        crop, np.ones(512, dtype=np.float32) / np.sqrt(512.0)
+    )
+
+    assert seen == [10, 20, 30, 40]
+    assert output.shape == (512, 512, 3)
+    # Reassembly must restore the same phase layout.
+    assert int(output[0::2, 0::2].mean()) == 11
+    assert int(output[0::2, 1::2].mean()) == 21
+    assert int(output[1::2, 0::2].mean()) == 31
+    assert int(output[1::2, 1::2].mean()) == 41
+
+
+def test_hyperswap_pixel_boost_swap_pastes_back():
+    image = np.zeros((128, 128, 3), dtype=np.uint8)
+    points = make_face(center=(64.0, 64.0), scale=32.0)
+    target = SimpleNamespace(kps=five_points_from_68(points))
+    source = SimpleNamespace(
+        normed_embedding=np.ones(512, dtype=np.float32) / np.sqrt(512.0)
+    )
+
+    swapper = HyperSwap256(
+        runner=lambda crop, _vector, _source_crop: np.full_like(crop, 220),
+        input_size=256,
+        pixel_boost=512,
+    )
+    output = swapper.swap(image, source, target)
+
+    assert output.shape == image.shape
+    assert output[64, 64].mean() > 20
+    np.testing.assert_array_equal(output[0, 0], image[0, 0])
+
+
+def test_hyperswap_pixel_boost_must_be_a_model_multiple():
+    with pytest.raises(ValueError):
+        HyperSwap256(runner=lambda *_: np.zeros((256, 256, 3)), pixel_boost=384)
+    with pytest.raises(ValueError):
+        HyperSwap256(runner=lambda *_: np.zeros((256, 256, 3)), pixel_boost=128)
+
+
 def test_hyperswap_feeds_arcface_128_crop_to_model():
     """The crop handed to the ONNX model must be the 128 template crop."""
     size = 256

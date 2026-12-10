@@ -699,6 +699,20 @@ result = swap_face(
 )
 ```
 
+`HyperSwap` modelinin özü 256px-dir; ayrı 512px ONNX çəkisi yoxdur. FaceFusion
+**pixel boost** ilə 512/768/1024 ölçülü hizalı crop-un sub-pixel phase
+plane-lərində eyni 256px modeli işlədir (512 = 2×2, 4 run):
+
+```python
+swapper = HyperSwap256(
+    "models/roop/hyperswap_256.onnx",
+    pixel_boost=512,   # 256 | 512 | 768 | 1024
+)
+```
+
+512 keyfiyyət/sürət balansı üçün tövsiyə olunur; 768/1024 daha ağırdır və
+tile/phase sərhədlərində artefakt riski artır.
+
 `liveportrait.py` istənilən LivePortrait pipeline-ını `Refiner` kimi sarır.
 Video swap üçün tövsiyə olunan sıra:
 

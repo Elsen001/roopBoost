@@ -39,11 +39,14 @@ LIP_LABELS = frozenset({U_LIP, L_LIP})
 INNER_MOUTH_LABELS = frozenset({MOUTH})
 MOUTH_LABELS = frozenset({MOUTH, U_LIP, L_LIP})
 
-#: Mouth opening (inner-lip height / mouth width) above which the mouth is
-#: treated as visibly open.  The neutral iBUG template measures ~0.07, a polite
-#: smile ~0.10 and a wide-open mouth is >0.20.  Keep this above the neutral
-#: template so a resting face is not classified as "open" every frame.
-OPEN_THRESHOLD = 0.09
+#: Mouth opening (lip separation / mouth width) above which the mouth is
+#: treated as visibly open.  ``mouth_openness`` combines the inner-lip height
+#: (precise for smiles) with the outer-lip separation (kept measurable when the
+#: 3D-68 model collapses the inner points onto the teeth).  On the combined
+#: scale the neutral iBUG template is ~0.07, a typical closed real face
+#: ~0.10-0.12 and a wide-open mouth >0.20.  Keep this above the closed range so
+#: a resting face is not restored as "open" every frame.
+OPEN_THRESHOLD = 0.13
 
 
 def _as_u8_rgb(image: np.ndarray) -> np.ndarray:
@@ -63,10 +66,25 @@ def _inner_height(points: np.ndarray) -> float:
 
 
 def mouth_openness(points68: Sequence[Sequence[float]]) -> float:
-    """Dimensionless opening: inner-lip height divided by outer mouth width."""
+    """Dimensionless opening: lip separation divided by outer mouth width.
+
+    Two measurements are combined because they fail in different situations:
+
+    * inner-lip height (62/66) is precise for small openings and smiles, but on
+      a real dark/open mouth the 3D-68 model often collapses the inner points
+      onto the teeth -- that reads as "closed" even while the mouth is wide
+      open, which made the mouth lock choose the closed-mouth seam branch;
+    * outer-lip height (51/57) stays measurable there; the iBUG template's
+      neutral outer ratio (~0.19) is shifted to the neutral inner ratio (~0.07)
+      before taking the maximum.
+    """
     points = validate_landmarks(points68)
     width = float(np.linalg.norm(points[48] - points[54]))
-    return float(_inner_height(points) / max(width, 1e-9))
+    if width <= 1e-9:
+        return 0.0
+    inner = float(_inner_height(points) / width)
+    outer = float(np.linalg.norm(points[51] - points[57]) / width)
+    return float(max(inner, outer - 0.117))
 
 
 def mouth_state(

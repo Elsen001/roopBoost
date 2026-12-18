@@ -109,12 +109,13 @@ The same package now also contains the production-oriented pieces:
 - **SDXL-Turbo preset** — `SDXLTurboRefiner` wraps a 4-step, `strength=0.18`
   img2img pass for 512px face crops.
 - **Baş dəyişmə (head swap)** — `swap_head` / `swap_face(..., include_head=True)`
-  replaces the target's head shell (hair, ears, temples, head outline, optional
-  upper neck) with the source's before the face swap; the face swapper still
-  fills the inner face, so the target keeps its own expression. Model-free
-  (numpy + OpenCV): a similarity transform on the 68 landmarks, a feathered
-  whole-head mask and LAB colour harmonisation. `head_strength` scales the
-  composite and `head_scale` grows/shrinks the head mask.
+  pastes the complete source head (hair, ears, temples, outline, face) onto the
+  target's own 68 landmarks before the face swap; the face swapper then repaints
+  the face in place with those same landmarks and the target's mouth expression
+  is locked from the original target frame. Model-free (numpy + OpenCV): a
+  similarity transform on the stable landmarks (eyes, nose bridge, jaw), a
+  feathered whole-head mask and LAB colour harmonisation. `head_strength`
+  scales the composite and `head_scale` grows/shrinks the head mask.
 - **High-angle 68-point landmarks** — `HRFFA68LandmarkProvider` runs
   PINTO0309's HRFFA whole-head aligner (yaw ±90°, pitch beyond ±85°, full 360°
   roll) and replaces the detector's frontal 68-point map when selected.
@@ -249,9 +250,11 @@ Two UI switches are opt-in and off by default:
   inner mouth (`include_lips=False`, `preserve_mouth=True`); checked lets the
   source lips/mouth through (`include_lips=True`, `preserve_mouth=False`).
 - **Baş dəyişmə** — unchecked is the normal face-only swap. Checked pastes the
-  source's hair, ears and head outline onto the target (`include_head=True`,
-  `head_strength` slider 0..1) while the face swapper keeps the target's face
-  region and expression. It works in both the image and video tabs.
+  source's hair, ears, head outline and face onto the target's own landmarks
+  (`include_head=True`, `head_strength` slider 0..1) and runs the face swapper
+  on top with the same target landmarks; the target's mouth expression is still
+  taken from the original target frame. It works in both the image and video
+  tabs.
 
 ## Running on a GPU VM (GCP Compute Engine, etc.)
 

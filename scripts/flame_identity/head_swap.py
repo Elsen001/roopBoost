@@ -13,11 +13,13 @@ replaces that whole shell with the source person's head:
 3. the source image is warped into the target frame, colour-harmonised to the
    target's lighting, and composited through a feathered mask.
 
-The inner face (the target's 68-point hull + forehead) is cut out of the mask
-by default: the face swapper still fills it, so the target keeps its own
-expression and motion while the head shape, hair and ears come from the source.
-Pass ``include_face=True`` to paste the source face pixels too (standalone use,
-no face swapper afterwards).
+The complete source head is pasted by default, including its face.  The face
+swapper then repaints the inner face on top of it using the *target's* own
+landmarks, so the result stays one coherent face: no target face ring shows
+through between the pasted head and the swapped face.
+Pass ``include_face=False`` to cut the target's inner face out of the mask
+(only useful when the target face is swapped separately without pasting the
+source face first).
 
 Model-free: numpy + OpenCV only.
 """
@@ -132,7 +134,7 @@ def swap_head(
     *,
     strength: float = 1.0,
     include_neck: bool = True,
-    include_face: bool = False,
+    include_face: bool = True,
     head_scale: float = 1.0,
     feather: float = 1.0,
     harmonize: bool = True,
@@ -141,9 +143,10 @@ def swap_head(
     """Paste the source head shape/hair onto the target frame (RGB uint8).
 
     ``strength`` in ``[0, 1]`` scales the final alpha (0 returns the target
-    unchanged).  ``include_face=False`` (default) leaves the target's inner face
-    (68-point hull + forehead) untouched for the face swapper; ``True`` pastes
-    the source face pixels too.  ``feather`` scales the edge softness.
+    unchanged).  ``include_face=True`` (default) pastes the whole source head
+    including its face; ``False`` leaves the target's inner face (68-point hull
+    + forehead) untouched for a separate face swapper.  ``feather`` scales the
+    edge softness.
     """
     source = np.asarray(source_rgb)
     target = np.asarray(target_rgb)
@@ -165,7 +168,15 @@ def swap_head(
     if span < 4.0:
         raise ValueError("target landmarks are too small to define a head")
 
-    matrix = head_similarity(src_pts, dst_pts)
+    if src_pts.shape[0] == 68:
+        # Eyes, nose bridge and jaw outline are stable under expression
+        # changes.  Brows (17-26) and lips (48-67) move with the expression, so
+        # fitting them too shifted the whole head off when the two faces smiled
+        # differently.
+        stable = np.concatenate([np.arange(0, 17), np.arange(27, 48)])
+        matrix = head_similarity(src_pts[stable], dst_pts[stable])
+    else:
+        matrix = head_similarity(src_pts, dst_pts)
 
     # 1. Source head mask, then warp image, mask and validity into the target.
     src_head = _filled_polygon(

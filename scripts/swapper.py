@@ -1013,20 +1013,19 @@ def _apply_head_swap(
     source_image: Any,
     target_bgr: np.ndarray,
     source_face: Any,
-    face_indices: Sequence[int],
+    target_points: Sequence[np.ndarray],
     *,
-    landmark_provider: Any = None,
-    landmark_smoother: Any = None,
     strength: float = 1.0,
-    include_neck: bool = True,
+    include_neck: bool = False,
     head_scale: float = 1.0,
 ) -> np.ndarray:
-    """Replace the target's head shell (hair, ears, outline) with the source's.
+    """Replace the target head with the source's, aligned on target landmarks.
 
-    Runs before the face swapper: the swapper still fills the inner face, so the
-    target keeps its expression while the head shape and hair come from the
-    source.  Returns the target frame unchanged when either side has no usable
-    68-point landmark map.
+    Runs before the face swapper.  The complete source head (face included) is
+    pasted onto the target landmarks measured on the *original* frame, so the
+    target's old face never shows around the pasted head.  The swapper then
+    runs with those same target landmarks and repaints the face in place.
+    Returns the frame unchanged when the source has no 68-point map.
     """
     from scripts.flame_identity.head_swap import swap_head
 
@@ -1038,40 +1037,29 @@ def _apply_head_swap(
         logger.info("Head swap skipped: no 68-point landmarks on the source face")
         return target_bgr
 
-    target_points = None
-    for face_num in face_indices:
-        face = get_face_single(target_bgr, face_index=face_num)
-        if face is None:
-            continue
-        _attach_predicted_landmarks(face, landmark_provider, target_bgr)
-        _stabilize_face_landmarks(face, landmark_smoother, key=int(face_num))
-        try:
-            points = _face_points(face)
-        except Exception:
-            continue
-        if points.shape[0] == 68:
-            target_points = points
-            break
-    if target_points is None:
-        logger.info("Head swap skipped: no 68-point landmarks on the target face")
-        return target_bgr
-
     source_rgb = np.asarray(_as_pil_image(source_image).convert("RGB"))
-    target_rgb = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2RGB)
-    try:
-        swapped_rgb = swap_head(
-            source_rgb,
-            target_rgb,
-            source_points,
-            target_points,
-            strength=float(strength),
-            include_neck=bool(include_neck),
-            head_scale=float(head_scale),
-        )
-    except Exception as exc:  # pragma: no cover - guard for odd detections
-        logger.warning("Head swap failed: %s", exc)
-        return target_bgr
-    return cv2.cvtColor(swapped_rgb, cv2.COLOR_RGB2BGR)
+    result = target_bgr
+    for points in target_points:
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        if points.shape != (68, 2):
+            continue
+        target_rgb = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
+        try:
+            swapped_rgb = swap_head(
+                source_rgb,
+                target_rgb,
+                source_points,
+                points,
+                strength=float(strength),
+                include_neck=bool(include_neck),
+                include_face=True,
+                head_scale=float(head_scale),
+            )
+        except Exception as exc:  # pragma: no cover - guard for odd detections
+            logger.warning("Head swap failed: %s", exc)
+            continue
+        result = cv2.cvtColor(swapped_rgb, cv2.COLOR_RGB2BGR)
+    return result
 
 
 def swap_face(
@@ -1097,7 +1085,7 @@ def swap_face(
     nsfw_check: bool = False,
     include_head: bool = False,
     head_strength: float = 1.0,
-    head_include_neck: bool = True,
+    head_include_neck: bool = False,
     head_scale: float = 1.0,
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
@@ -1135,11 +1123,12 @@ def swap_face(
     ``ifnude`` gate and skip the swap on confidently explicit images.
 
     ``include_head`` (default off) adds the whole-head stage: the source's
-    head outline, hair and ears replace the target's before the face swap, so
-    the result carries the source head shape while the face swapper still
-    fills the inner face with the target's own expression.  ``head_strength``
-    scales that composite (0..1), ``head_scale`` grows/shrinks the head mask
-    around the source's natural head size.
+    head (outline, hair, ears, face) is pasted onto the target's own landmarks
+    before the face swap; the face swapper then repaints the face in place with
+    those same landmarks, and the target's mouth expression is still locked
+    from the original target frame.  ``head_strength`` scales that composite
+    (0..1), ``head_scale`` grows/shrinks the head mask around the source's
+    natural head size.
     """
     result_image = target_img
     try:
@@ -1176,20 +1165,10 @@ def swap_face(
                 )
 
         if source_face is not None:
-            target_bgr = cv2.cvtColor(np.array(target_img), cv2.COLOR_RGB2BGR)
-            if include_head and head_strength > 0:
-                target_bgr = _apply_head_swap(
-                    source_views[0],
-                    target_bgr,
-                    source_face,
-                    sorted(faces_index),
-                    landmark_provider=landmark_provider,
-                    landmark_smoother=landmark_smoother,
-                    strength=head_strength,
-                    include_neck=head_include_neck,
-                    head_scale=head_scale,
-                )
-            result = target_bgr
+            original_target_bgr = cv2.cvtColor(
+                np.array(target_img), cv2.COLOR_RGB2BGR
+            )
+            target_bgr = original_target_bgr
             model_path = (
                 os.path.join(os.path.abspath(os.path.dirname(__file__)), model)
                 if model is not None
@@ -1213,30 +1192,50 @@ def swap_face(
                 except Exception:
                     pass
 
+            # Detect the target faces once on the *original* frame.  The face
+            # swapper must align with the target's own landmarks, not with
+            # landmarks re-measured on the pasted head (that made the swapped
+            # face slide against the head).
             target_faces = []
             target_face_indices = list(faces_index)
             detected_face_indices = []
             for face_num in target_face_indices:
-                target_face = get_face_single(target_bgr, face_index=face_num)
+                target_face = get_face_single(
+                    original_target_bgr, face_index=face_num
+                )
                 if target_face is not None:
                     _attach_predicted_landmarks(
-                        target_face, landmark_provider, target_bgr
+                        target_face, landmark_provider, original_target_bgr
                     )
                     _stabilize_face_landmarks(
                         target_face, landmark_smoother, key=int(face_num)
                     )
                     target_faces.append(target_face)
                     detected_face_indices.append(int(face_num))
-                    if swapper is not None:
-                        result = swapper.swap(result, source_face, target_face)
-                    else:
-                        result = face_swapper.get(result, target_face, source_face)
                 else:
                     logger.info(f"No target face found for {face_num}")
             # Remember where the face was *before* the generative stages.  The
             # target mouth must later be warped from this geometry to wherever
             # the refiner put the face.
             initial_target_points = [_face_points(face) for face in target_faces]
+
+            if include_head and head_strength > 0 and target_faces:
+                target_bgr = _apply_head_swap(
+                    source_views[0],
+                    original_target_bgr,
+                    source_face,
+                    initial_target_points,
+                    strength=head_strength,
+                    include_neck=head_include_neck,
+                    head_scale=head_scale,
+                )
+
+            result = target_bgr
+            for target_face in target_faces:
+                if swapper is not None:
+                    result = swapper.swap(result, source_face, target_face)
+                else:
+                    result = face_swapper.get(result, target_face, source_face)
 
             # IP-Adapter / FaceID identity reference: the source face crop for
             # image-prompt adapters and the normalised ArcFace vector for
@@ -1326,7 +1325,7 @@ def swap_face(
                 # that closed an open target mouth and squeezed the chin.
                 current_points = [_face_points(face) for face in mask_faces]
                 mouth_targets, mouth_points = _warp_target_for_mouth(
-                    target_bgr, initial_target_points, current_points
+                    original_target_bgr, initial_target_points, current_points
                 )
             else:
                 mouth_targets, mouth_points = [], []

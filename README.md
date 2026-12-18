@@ -241,3 +241,31 @@ Two UI switches are opt-in and off by default:
 - **Ağız və dodaqları da swap et** — unchecked keeps the target's lips and
   inner mouth (`include_lips=False`, `preserve_mouth=True`); checked lets the
   source lips/mouth through (`include_lips=True`, `preserve_mouth=False`).
+
+## Running on a GPU VM (GCP Compute Engine, etc.)
+
+`modal_app.py` itself targets Modal, but `vm_app.py` serves the same Gradio UI
+as a normal FastAPI/uvicorn app on any CUDA VM. Use a GPU instance (L4, T4,
+A100, ...) with a CUDA 12.x driver and at least ~50 GB free disk for the
+optional models.
+
+```bash
+git clone https://github.com/Elsen001/roopBoost.git
+cd roopBoost
+bash deploy_gcp_vm.sh          # apt deps, uv, .venv, LivePortrait source
+export ROOP_USERNAME=admin
+export ROOP_PASSWORD='strong-password'
+.venv/bin/python vm_app.py --host 127.0.0.1 --port 7860
+```
+
+Models are downloaded on first use into `./models` (or `--model-root`); run
+`.venv/bin/python vm_app.py --prefetch` once to download everything ahead of
+time. Prefer keeping the server on `127.0.0.1` and reaching it through a tunnel:
+
+```bash
+gcloud compute ssh INSTANCE_NAME --zone=ZONE -- -L 7860:127.0.0.1:7860
+# then open http://127.0.0.1:7860
+```
+
+For public access, bind `0.0.0.0`, open only the needed firewall port (or put
+Caddy/Nginx with HTTPS in front), and always keep the Gradio login enabled.

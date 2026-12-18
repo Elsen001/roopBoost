@@ -1017,15 +1017,17 @@ def _apply_head_swap(
     *,
     strength: float = 1.0,
     include_neck: bool = False,
+    include_hair: bool = False,
     head_scale: float = 1.0,
 ) -> np.ndarray:
     """Replace the target head with the source's, aligned on target landmarks.
 
-    Runs before the face swapper.  The complete source head (face included) is
-    pasted onto the target landmarks measured on the *original* frame, so the
-    target's old face never shows around the pasted head.  The swapper then
-    runs with those same target landmarks and repaints the face in place.
-    Returns the frame unchanged when the source has no 68-point map.
+    Runs before the face swapper.  The source head (face included, hair cut
+    out) is pasted onto the target landmarks measured on the *original* frame,
+    so the target's old face never shows around the pasted head and the
+    target's own hair stays.  The swapper then runs with those same target
+    landmarks and repaints the face in place.  Returns the frame unchanged
+    when the source has no 68-point map.
     """
     from scripts.flame_identity.head_swap import swap_head
 
@@ -1053,6 +1055,7 @@ def _apply_head_swap(
                 strength=float(strength),
                 include_neck=bool(include_neck),
                 include_face=True,
+                include_hair=bool(include_hair),
                 head_scale=float(head_scale),
             )
         except Exception as exc:  # pragma: no cover - guard for odd detections
@@ -1086,6 +1089,7 @@ def swap_face(
     include_head: bool = False,
     head_strength: float = 1.0,
     head_include_neck: bool = False,
+    head_include_hair: bool = False,
     head_scale: float = 1.0,
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
@@ -1123,12 +1127,13 @@ def swap_face(
     ``ifnude`` gate and skip the swap on confidently explicit images.
 
     ``include_head`` (default off) adds the whole-head stage: the source's
-    head (outline, hair, ears, face) is pasted onto the target's own landmarks
+    head (face, ears, forehead) is pasted onto the target's own landmarks
     before the face swap; the face swapper then repaints the face in place with
     those same landmarks, and the target's mouth expression is still locked
-    from the original target frame.  ``head_strength`` scales that composite
-    (0..1), ``head_scale`` grows/shrinks the head mask around the source's
-    natural head size.
+    from the original target frame.  The source hair is cut out by default
+    (``head_include_hair=False``), so the target's original hair stays;
+    ``head_strength`` scales that composite (0..1), ``head_scale``
+    grows/shrinks the head mask around the source's natural head size.
     """
     result_image = target_img
     try:
@@ -1227,6 +1232,7 @@ def swap_face(
                     initial_target_points,
                     strength=head_strength,
                     include_neck=head_include_neck,
+                    include_hair=head_include_hair,
                     head_scale=head_scale,
                 )
 

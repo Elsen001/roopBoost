@@ -109,6 +109,23 @@ def _extract_tar(
         archive.extractall(target, members=members)
 
 
+def _resolve_commit_sha(repo: str, ref: str) -> str | None:
+    """Latest commit SHA of ``ref`` on GitHub, or ``None`` on any error."""
+    import json
+
+    try:
+        request = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/commits/{ref}",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "roopboost"},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.load(response)
+        sha = payload.get("sha")
+        return str(sha) if sha else None
+    except Exception:
+        return None
+
+
 def _ensure_scripts_package() -> Path:
     """``scripts/`` paketinin mövcudluğunu təmin et.
 
@@ -129,6 +146,21 @@ def _ensure_scripts_package() -> Path:
         f"https://codeload.github.com/{SOURCE_REPO}/tar.gz/refs/heads/{SOURCE_REF}",
     )
     marker = target / ".source_url"
+    # The branch URL never changes, so a cache keyed only by that URL kept the
+    # Space on the scripts from its first start forever.  Resolve the branch
+    # head commit and key the cache by it, so every push to the branch is picked
+    # up on the next restart.
+    cache_key = url
+    cache_allowed = True
+    if not os.environ.get("ROOP_SCRIPTS_URL") and os.environ.get(
+        "ROOP_SCRIPTS_REFRESH", "1"
+    ) not in ("0", "false", "False"):
+        sha = _resolve_commit_sha(SOURCE_REPO, SOURCE_REF)
+        if sha:
+            url = f"https://codeload.github.com/{SOURCE_REPO}/tar.gz/{sha}"
+            cache_key = sha
+        else:
+            cache_allowed = False
 
     def _find_candidate() -> Path | None:
         if not target.is_dir():
@@ -143,7 +175,7 @@ def _ensure_scripts_package() -> Path:
     except OSError:
         cached_url = ""
     candidate = _find_candidate()
-    if candidate is not None and cached_url == url:
+    if candidate is not None and cache_allowed and cached_url == cache_key:
         if str(candidate) not in sys.path:
             sys.path.insert(0, str(candidate))
         return candidate
@@ -159,7 +191,7 @@ def _ensure_scripts_package() -> Path:
         keep_member=lambda name: "/scripts/" in name or name.endswith("/scripts"),
     )
     archive_path.unlink(missing_ok=True)
-    marker.write_text(url, encoding="utf-8")
+    marker.write_text(cache_key, encoding="utf-8")
 
     candidate = _find_candidate()
     if candidate is None:

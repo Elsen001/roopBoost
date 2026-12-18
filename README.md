@@ -109,9 +109,10 @@ The same package now also contains the production-oriented pieces:
 - **SDXL-Turbo preset** — `SDXLTurboRefiner` wraps a 4-step, `strength=0.18`
   img2img pass for 512px face crops.
 - **Baş dəyişmə (head swap)** — `swap_head` / `swap_face(..., include_head=True)`
-  pastes the source head (face, ears, forehead, neck) onto the target's own 68
-  landmarks before the face swap; the source hair is cut out of the mask
-  (`include_hair=False` by default), so the target's original hair stays. The
+  pastes only the source face (jaw + forehead up to the hairline) onto the
+  target's own 68 landmarks before the face swap; the source hair, ears and
+  neck are cut out of the mask (`include_hair=False` by default), so the
+  target's original hair, ears and neck stay. The
   face swapper then repaints the face in place with those same landmarks and
   the target's mouth expression is locked from the original target frame.
   Model-free (numpy + OpenCV): a similarity transform on the stable landmarks
@@ -252,12 +253,12 @@ Two UI switches are opt-in and off by default:
   inner mouth (`include_lips=False`, `preserve_mouth=True`); checked lets the
   source lips/mouth through (`include_lips=True`, `preserve_mouth=False`).
 - **Baş dəyişmə** — unchecked is the normal face-only swap. Checked pastes the
-  source's face, ears and forehead onto the target's own landmarks
+  source's face (jaw + forehead) onto the target's own landmarks
   (`include_head=True`, `head_strength` slider 0..1) and runs the face swapper
-  on top with the same target landmarks; the source hair is not pasted, so the
-  target's original hair stays, and the target's mouth expression is still
-  taken from the original target frame. It works in both the image and video
-  tabs.
+  on top with the same target landmarks; the source hair, ears and neck are
+  not pasted, so the target's original hair, ears and neck stay, and the
+  target's mouth expression is still taken from the original target frame. It
+  works in both the image and video tabs.
 
 ## Running on a GPU VM (GCP Compute Engine, etc.)
 

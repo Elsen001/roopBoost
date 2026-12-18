@@ -61,21 +61,25 @@ def head_polygon(
 
     ``head_scale`` grows or shrinks the extensions beyond the face contour
     (hair volume and hair height); ``1.0`` is a natural full head.  With
-    ``include_hair=False`` the outline stops at the hairline (forehead arc),
-    so the source hair is not pasted and the target's own hair stays.  The
-    result is a convex polygon in image coordinates.
+    ``include_hair=False`` the outline is the face only (jaw + forehead up to
+    the hairline): no source hair, ears or side skin, so the target's own hair,
+    ears and neck stay.  The result is a convex polygon in image coordinates.
     """
     pts, axis, up, brow_centre, chin, width, height = _face_frame(points)
     scale = max(float(head_scale), 0.1)
-    if include_hair:
-        side_extra = 0.16 * width * scale
-        crown = 0.62 * height * scale
-        temple_rise = 0.12 * height
-    else:
-        # Skin only: ears at cheek height and the forehead up to the hairline.
-        side_extra = 0.10 * width * scale
-        crown = 0.42 * height * scale
-        temple_rise = 0.05 * height
+    if not include_hair:
+        # Face skin only: 68-point contour + synthetic hairline arc.
+        polygon = list(face_mask_polygon(pts))
+        if include_neck:
+            down = -up
+            neck = 0.28 * height
+            polygon.append(chin + down * neck - axis * (0.34 * width))
+            polygon.append(chin + down * neck + axis * (0.34 * width))
+        return np.asarray(polygon, dtype=np.float64)
+
+    side_extra = 0.16 * width * scale
+    crown = 0.62 * height * scale
+    temple_rise = 0.12 * height
     exp_half = 0.5 * width + side_extra
 
     polygon = list(pts[0:17])  # jaw contour, right temple -> chin -> left temple

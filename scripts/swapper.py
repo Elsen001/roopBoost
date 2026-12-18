@@ -1125,10 +1125,10 @@ def swap_face(
     ``include_head`` (default off) adds the whole-head stage: the source's
     head (outline, hair, ears, face) is pasted onto the target's own landmarks
     before the face swap; the face swapper then repaints the face in place with
-    those same landmarks, and the target's mouth expression is still locked
-    from the original target frame.  ``head_strength`` scales that composite
-    (0..1), ``head_scale`` grows/shrinks the head mask around the source's
-    natural head size.
+    those same landmarks.  With ``include_head`` the target's mouth lock is
+    skipped, so the source lips come through with the rest of the pasted head.
+    ``head_strength`` scales that composite (0..1), ``head_scale``
+    grows/shrinks the head mask around the source's natural head size.
     """
     result_image = target_img
     try:
@@ -1141,6 +1141,12 @@ def swap_face(
             "NSFW filtri hədəf şəkli işarələdi; swap atlandı. "
             "Filtri söndürmək üçün UI-da «NSFW filtri» seçimini bağlayın."
         )
+    head_active = bool(include_head and head_strength > 0)
+    # A head swap replaces the whole head, lips included.  Locking the
+    # target's mouth on top of the pasted head left the target's lips sitting
+    # on the source face (they did not match it).
+    effective_preserve_mouth = bool(preserve_mouth and not head_active)
+    effective_include_lips = bool(include_lips or head_active)
     if (model is not None or swapper is not None) and not scale:
         # ``source_img`` may itself be a list; keep the old single-image API.
         if isinstance(source_img, (list, tuple)):
@@ -1311,14 +1317,16 @@ def swap_face(
                     swapped_rgb,
                     original_rgb,
                     face_parser,
-                    include_lips=include_lips,
+                    include_lips=effective_include_lips,
                     include_neck=include_neck,
-                    protect_mouth=preserve_mouth,
+                    protect_mouth=effective_preserve_mouth,
                     parse_swapped=True,
                 )
                 result = cv2.cvtColor(parsed.image, cv2.COLOR_RGB2BGR)
 
-            if target_faces and (not include_lips or preserve_mouth):
+            if target_faces and (
+                not effective_include_lips or effective_preserve_mouth
+            ):
                 # Use the target's own mouth landmarks, moved only by the rigid
                 # face pose measured on nose/eye points.  Re-detecting the mouth
                 # on the swapped image would measure the *swapped* expression;
@@ -1330,7 +1338,7 @@ def swap_face(
             else:
                 mouth_targets, mouth_points = [], []
 
-            if not include_lips:
+            if not effective_include_lips:
                 # "Ağız/dodaq swapı" seçimi bağlıdır: parser olsa da olmasa da
                 # hədəfin dodaqları və ağız boşluğu qalsın.
                 for target_image, points in zip(mouth_targets, mouth_points):
@@ -1338,7 +1346,7 @@ def swap_face(
                         result, target_image, points
                     )
 
-            if preserve_mouth:
+            if effective_preserve_mouth:
                 # Run last: seam blending and the parser pass may both touch the
                 # mouth, and the target's mouth must win in every case.  An open
                 # target mouth is an expression, so its lips + cavity are taken

@@ -1009,6 +1009,71 @@ def identity_transfer_score(
     )
 
 
+def _apply_head_swap(
+    source_image: Any,
+    target_bgr: np.ndarray,
+    source_face: Any,
+    face_indices: Sequence[int],
+    *,
+    landmark_provider: Any = None,
+    landmark_smoother: Any = None,
+    strength: float = 1.0,
+    include_neck: bool = True,
+    head_scale: float = 1.0,
+) -> np.ndarray:
+    """Replace the target's head shell (hair, ears, outline) with the source's.
+
+    Runs before the face swapper: the swapper still fills the inner face, so the
+    target keeps its expression while the head shape and hair come from the
+    source.  Returns the target frame unchanged when either side has no usable
+    68-point landmark map.
+    """
+    from scripts.flame_identity.head_swap import swap_head
+
+    try:
+        source_points = _face_points(source_face)
+    except Exception:
+        source_points = np.empty((0, 2))
+    if source_points.shape[0] != 68:
+        logger.info("Head swap skipped: no 68-point landmarks on the source face")
+        return target_bgr
+
+    target_points = None
+    for face_num in face_indices:
+        face = get_face_single(target_bgr, face_index=face_num)
+        if face is None:
+            continue
+        _attach_predicted_landmarks(face, landmark_provider, target_bgr)
+        _stabilize_face_landmarks(face, landmark_smoother, key=int(face_num))
+        try:
+            points = _face_points(face)
+        except Exception:
+            continue
+        if points.shape[0] == 68:
+            target_points = points
+            break
+    if target_points is None:
+        logger.info("Head swap skipped: no 68-point landmarks on the target face")
+        return target_bgr
+
+    source_rgb = np.asarray(_as_pil_image(source_image).convert("RGB"))
+    target_rgb = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2RGB)
+    try:
+        swapped_rgb = swap_head(
+            source_rgb,
+            target_rgb,
+            source_points,
+            target_points,
+            strength=float(strength),
+            include_neck=bool(include_neck),
+            head_scale=float(head_scale),
+        )
+    except Exception as exc:  # pragma: no cover - guard for odd detections
+        logger.warning("Head swap failed: %s", exc)
+        return target_bgr
+    return cv2.cvtColor(swapped_rgb, cv2.COLOR_RGB2BGR)
+
+
 def swap_face(
     source_img: Image.Image,
     target_img: Image.Image,
@@ -1030,6 +1095,10 @@ def swap_face(
     landmark_provider: Any = None,
     landmark_smoother: Any = None,
     nsfw_check: bool = False,
+    include_head: bool = False,
+    head_strength: float = 1.0,
+    head_include_neck: bool = True,
+    head_scale: float = 1.0,
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
 
@@ -1064,6 +1133,13 @@ def swap_face(
 
     ``nsfw_check`` is off by default.  Pass ``True`` to run the optional
     ``ifnude`` gate and skip the swap on confidently explicit images.
+
+    ``include_head`` (default off) adds the whole-head stage: the source's
+    head outline, hair and ears replace the target's before the face swap, so
+    the result carries the source head shape while the face swapper still
+    fills the inner face with the target's own expression.  ``head_strength``
+    scales that composite (0..1), ``head_scale`` grows/shrinks the head mask
+    around the source's natural head size.
     """
     result_image = target_img
     try:
@@ -1101,6 +1177,18 @@ def swap_face(
 
         if source_face is not None:
             target_bgr = cv2.cvtColor(np.array(target_img), cv2.COLOR_RGB2BGR)
+            if include_head and head_strength > 0:
+                target_bgr = _apply_head_swap(
+                    source_views[0],
+                    target_bgr,
+                    source_face,
+                    sorted(faces_index),
+                    landmark_provider=landmark_provider,
+                    landmark_smoother=landmark_smoother,
+                    strength=head_strength,
+                    include_neck=head_include_neck,
+                    head_scale=head_scale,
+                )
             result = target_bgr
             model_path = (
                 os.path.join(os.path.abspath(os.path.dirname(__file__)), model)

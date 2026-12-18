@@ -132,6 +132,7 @@ from .harmonize import (
     harmonize_colors,
     mask_from_points,
 )
+from .head_swap import head_polygon, head_similarity, swap_head
 from .hyperswap import (
     HyperSwap256,
     find_hyperswap_model,
@@ -400,6 +401,8 @@ __all__ = [
     "gaze_offset",
     "gaze_offsets",
     "get_embedding_provider",
+    "head_polygon",
+    "head_similarity",
     "get_provider",
     "harmonize_colors",
     "identity_distance",
@@ -434,6 +437,7 @@ __all__ = [
     "shape_from_flame",
     "shape_from_points",
     "smooth_plans",
+    "swap_head",
     "swap_label_set",
     "temporal_attention_refine",
     "temporal_flicker",

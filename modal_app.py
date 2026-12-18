@@ -752,6 +752,8 @@ def web_app():
         swap_mouth,
         nsfw_filter,
         consent,
+        head_swap,
+        head_strength,
     ):
         if not consent:
             raise gr.Error("Davam etmək üçün istifadə hüququnuz olduğunu təsdiqləyin.")
@@ -808,6 +810,8 @@ def web_app():
             # themselves stay swapped when the target mouth is closed.
             preserve_mouth=True,
             nsfw_check=bool(nsfw_filter),
+            include_head=bool(head_swap),
+            head_strength=float(head_strength),
         )
         if result.path is None:
             raise gr.Error("Şəkil emal edilə bilmədi.")
@@ -845,6 +849,8 @@ def web_app():
         swap_mouth,
         nsfw_filter,
         consent,
+        head_swap,
+        head_strength,
         progress=gr.Progress(),
     ):
         if not consent:
@@ -964,6 +970,8 @@ def web_app():
                             # running the detector per frame would dominate the
                             # runtime.
                             nsfw_check=False,
+                            include_head=bool(head_swap),
+                            head_strength=float(head_strength),
                         )
                         if result.path is not None:
                             try:
@@ -1083,6 +1091,16 @@ def web_app():
                 ),
                 value=False,
             )
+            head_swap = gr.Checkbox(
+                label=(
+                    "Baş dəyişmə: saç, qulaq və baş konturu mənbədən "
+                    "götürülsün (üz mimikası hədəfdə qalır)"
+                ),
+                value=False,
+            )
+            head_strength = gr.Slider(
+                0.0, 1.0, value=1.0, step=0.05, label="Baş dəyişmə gücü"
+            )
         with gr.Accordion("68 nöqtəli landmark / kəskin bucaqlar", open=False):
             landmark_backend = gr.Dropdown(
                 choices=[
@@ -1187,6 +1205,8 @@ def web_app():
                         swap_mouth,
                         nsfw_filter,
                         consent,
+                        head_swap,
+                        head_strength,
                     ],
                     outputs=output,
                 )
@@ -1236,6 +1256,8 @@ def web_app():
                         swap_mouth,
                         nsfw_filter,
                         consent,
+                        head_swap,
+                        head_strength,
                     ],
                     outputs=video_output,
                 )

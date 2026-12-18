@@ -54,41 +54,27 @@ def head_polygon(
     points: Sequence[Sequence[float]],
     *,
     include_neck: bool = True,
-    include_hair: bool = True,
     head_scale: float = 1.0,
 ) -> np.ndarray:
     """Whole-head outline (jaw, ears, temples, crown/hair) from 68 landmarks.
 
     ``head_scale`` grows or shrinks the extensions beyond the face contour
-    (hair volume and hair height); ``1.0`` is a natural full head.  With
-    ``include_hair=False`` the outline is the face only (jaw + forehead up to
-    the hairline): no source hair, ears or side skin, so the target's own hair,
-    ears and neck stay.  The result is a convex polygon in image coordinates.
+    (hair volume and hair height); ``1.0`` is a natural full head.  The result
+    is a convex polygon in image coordinates.
     """
     pts, axis, up, brow_centre, chin, width, height = _face_frame(points)
     scale = max(float(head_scale), 0.1)
-    if not include_hair:
-        # Face skin only: 68-point contour + synthetic hairline arc.
-        polygon = list(face_mask_polygon(pts))
-        if include_neck:
-            down = -up
-            neck = 0.28 * height
-            polygon.append(chin + down * neck - axis * (0.34 * width))
-            polygon.append(chin + down * neck + axis * (0.34 * width))
-        return np.asarray(polygon, dtype=np.float64)
-
     side_extra = 0.16 * width * scale
     crown = 0.62 * height * scale
-    temple_rise = 0.12 * height
     exp_half = 0.5 * width + side_extra
 
     polygon = list(pts[0:17])  # jaw contour, right temple -> chin -> left temple
     # Ears: widest point of a real head sits at cheek height, outside the jaw.
     polygon.append(pts[3] - axis * side_extra * 0.9)
     polygon.append(pts[13] + axis * side_extra * 0.9)
-    # Temples rising toward the hairline.
-    polygon.append(pts[0] + up * temple_rise - axis * side_extra * 0.6)
-    polygon.append(pts[16] + up * temple_rise + axis * side_extra * 0.6)
+    # Temples rising into the hair.
+    polygon.append(pts[0] + up * (0.12 * height) - axis * side_extra * 0.6)
+    polygon.append(pts[16] + up * (0.12 * height) + axis * side_extra * 0.6)
     # Crown / hair arc, slightly flatter at the sides like a skull.
     for t in np.linspace(-1.0, 1.0, 11):
         polygon.append(
@@ -149,7 +135,6 @@ def swap_head(
     strength: float = 1.0,
     include_neck: bool = True,
     include_face: bool = True,
-    include_hair: bool = True,
     head_scale: float = 1.0,
     feather: float = 1.0,
     harmonize: bool = True,
@@ -160,9 +145,8 @@ def swap_head(
     ``strength`` in ``[0, 1]`` scales the final alpha (0 returns the target
     unchanged).  ``include_face=True`` (default) pastes the whole source head
     including its face; ``False`` leaves the target's inner face (68-point hull
-    + forehead) untouched for a separate face swapper.  ``include_hair=False``
-    cuts the source hair out of the mask (the outline stops at the hairline),
-    so the target's original hair stays.  ``feather`` scales the edge softness.
+    + forehead) untouched for a separate face swapper.  ``feather`` scales the
+    edge softness.
     """
     source = np.asarray(source_rgb)
     target = np.asarray(target_rgb)
@@ -196,12 +180,7 @@ def swap_head(
 
     # 1. Source head mask, then warp image, mask and validity into the target.
     src_head = _filled_polygon(
-        head_polygon(
-            src_pts,
-            include_neck=include_neck,
-            include_hair=include_hair,
-            head_scale=head_scale,
-        ),
+        head_polygon(src_pts, include_neck=include_neck, head_scale=head_scale),
         source.shape,
     )
     warped = cv2.warpAffine(

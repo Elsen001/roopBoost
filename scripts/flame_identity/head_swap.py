@@ -126,6 +126,83 @@ def _filled_polygon(points: np.ndarray, shape: Sequence[int]) -> np.ndarray:
     return mask
 
 
+def _segment_head(
+    image_rgb: np.ndarray,
+    points: Sequence[Sequence[float]],
+    *,
+    include_neck: bool = False,
+    head_scale: float = 1.0,
+) -> np.ndarray:
+    """Model-free silhouette of the head (face, hair, ears) via GrabCut.
+
+    The 68 landmarks only describe the face; the convex ``head_polygon`` guess
+    also covers background corners around short hair.  GrabCut, seeded with the
+    inner face as sure foreground and a generous head polygon as probable
+    foreground, splits the real head/hair from the background.  Falls back to
+    the plain polygon guess when GrabCut gives an implausible area.
+    """
+    height, width = image_rgb.shape[:2]
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    scale = min(1.0, 512.0 / max(height, width))
+    sw = max(32, int(round(width * scale)))
+    sh = max(32, int(round(height * scale)))
+    small = cv2.resize(image_rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+    sp = pts * scale
+
+    def _mask(scale_h: float) -> np.ndarray:
+        return _filled_polygon(
+            head_polygon(
+                sp, include_neck=include_neck, head_scale=scale_h
+            ),
+            (sh, sw),
+        )
+
+    base = _mask(head_scale)
+    search = _mask(head_scale * 1.9)
+    allow = _mask(head_scale * 1.35)
+    core = _filled_polygon(face_mask_polygon(sp), (sh, sw))
+    if not core.any() or not search.any():
+        return cv2.resize(base, (width, height), interpolation=cv2.INTER_LINEAR)
+
+    gc = np.full((sh, sw), cv2.GC_BGD, dtype=np.uint8)
+    gc[search > 0] = cv2.GC_PR_FGD
+    gc[core > 0] = cv2.GC_FGD
+    filled = base
+    try:
+        cv2.grabCut(
+            cv2.cvtColor(small, cv2.COLOR_RGB2BGR),
+            gc,
+            None,
+            np.zeros((1, 65), np.float64),
+            np.zeros((1, 65), np.float64),
+            5,
+            cv2.GC_INIT_WITH_MASK,
+        )
+        fg = np.where(
+            (gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD), 255, 0
+        ).astype(np.uint8)
+        fg[allow == 0] = 0
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(fg, 8)
+        if count > 1:
+            overlap = [
+                int(((labels == i) & (core > 0)).sum()) for i in range(1, count)
+            ]
+            best = 1 + int(np.argmax(overlap)) if max(overlap) > 0 else 1 + int(
+                np.argmax(stats[1:, cv2.CC_STAT_AREA])
+            )
+            fg = np.where(labels == best, 255, 0).astype(np.uint8)
+        contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        closed = np.zeros_like(fg)
+        cv2.drawContours(closed, contours, -1, 255, -1)
+        base_area = max(1.0, float((base > 0).sum()))
+        seg_area = float((closed > 0).sum())
+        if 0.45 * base_area <= seg_area <= 2.5 * base_area:
+            filled = closed
+    except cv2.error:
+        pass
+    return cv2.resize(filled, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
 def swap_head(
     source_rgb: np.ndarray,
     target_rgb: np.ndarray,
@@ -178,10 +255,10 @@ def swap_head(
     else:
         matrix = head_similarity(src_pts, dst_pts)
 
-    # 1. Source head mask, then warp image, mask and validity into the target.
-    src_head = _filled_polygon(
-        head_polygon(src_pts, include_neck=include_neck, head_scale=head_scale),
-        source.shape,
+    # 1. Source head mask (real silhouette, not a background-filled hull), then
+    # warp image, mask and validity into the target.
+    src_head = _segment_head(
+        source, src_pts, include_neck=include_neck, head_scale=head_scale
     )
     warped = cv2.warpAffine(
         source,
@@ -210,9 +287,69 @@ def swap_head(
     warped_mask[validity < 255] = 0
 
     # 2. Keep the target's inner face for the face swapper (unless asked not to).
+    inner = None
     if not include_face:
         inner = _filled_polygon(face_mask_polygon(dst_pts), (height, width))
         warped_mask[inner > 0] = 0
+
+    # 2b. Remove the target's own head (hair, ears, face) from under the paste.
+    # Otherwise the target's hair sticks out around a smaller pasted head and
+    # the result looks shifted sideways.  Only the area the source head does
+    # not cover is visible, and it is filled from the target's background.
+    target_head = _segment_head(
+        target, dst_pts, include_neck=include_neck, head_scale=head_scale
+    )
+    if inner is not None:
+        # The target's own face is kept (swapped separately): clean only the
+        # hair / ears around it.
+        target_head = np.where(inner > 0, 0, target_head).astype(np.uint8)
+    clean_target = target
+    if target_head.any() and float((target_head > 0).mean()) < 0.85:
+        radius = max(2.0, 0.02 * span)
+        grow = max(1, int(round(0.012 * span)))
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1)
+        )
+        fill_mask = cv2.dilate(target_head, kernel)
+        # Fill the removed head from the *background* only: neck, skin and
+        # clothes below the chin would otherwise smear into the fill as a
+        # brown ghost shaped like the old hair.  Excluding everything below
+        # the chin leaves the wall/background around the head as donor.
+        exclude = fill_mask.copy()
+        rows = np.nonzero(exclude.any(axis=1))[0]
+        if rows.size:
+            exclude[int(rows.max()):, :] = 255
+        donor = float((exclude == 0).sum()) / float(height * width * 0.05)
+        if donor < 1.0:
+            exclude = fill_mask
+        # The fill is defocused background: inpainting at a reduced size is
+        # enough and much faster on large photos.
+        fill_scale = min(1.0, 512.0 / max(height, width))
+        if fill_scale < 1.0:
+            fw = max(32, int(round(width * fill_scale)))
+            fh = max(32, int(round(height * fill_scale)))
+            small_target = cv2.resize(target, (fw, fh), interpolation=cv2.INTER_AREA)
+            small_exclude = cv2.resize(exclude, (fw, fh), interpolation=cv2.INTER_NEAREST)
+            filled_small = cv2.inpaint(
+                small_target, small_exclude, max(2.0, radius * fill_scale), cv2.INPAINT_TELEA
+            )
+            filled = cv2.resize(filled_small, (width, height), interpolation=cv2.INTER_LINEAR)
+        else:
+            filled = cv2.inpaint(target, exclude, radius, cv2.INPAINT_TELEA)
+        # Background is blurred; smoothing hides the inpaint streaks and the
+        # feathered edge hides the outline of the removed target head.
+        sigma = max(1.0, 0.018 * span)
+        filled = cv2.GaussianBlur(filled, (0, 0), sigma)
+        soft_head = cv2.GaussianBlur(
+            target_head.astype(np.float32) / 255.0, (0, 0), sigma
+        )[..., None]
+        clean_target = np.clip(
+            filled.astype(np.float32) * soft_head
+            + target.astype(np.float32) * (1.0 - soft_head)
+            + 0.5,
+            0.0,
+            255.0,
+        ).astype(np.uint8)
 
     # 3. Soft edge: the seam is a silhouette, so a small inset + blur is enough.
     edge = max(1, int(round(0.012 * span * max(feather, 0.0))))
@@ -253,11 +390,12 @@ def swap_head(
         except ValueError:
             pass
 
-    # 5. Composite.
+    # 5. Composite onto the cleaned target (background fill where the old head
+    # used to be); the colour reference stays the original target.
     alpha = (soft * strength)[..., None]
     blended = (
         warped.astype(np.float32) * alpha
-        + target.astype(np.float32) * (1.0 - alpha)
+        + clean_target.astype(np.float32) * (1.0 - alpha)
     )
     return np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
 

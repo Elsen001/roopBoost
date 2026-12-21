@@ -1017,17 +1017,26 @@ def _apply_head_swap(
     *,
     strength: float = 1.0,
     include_neck: bool = False,
+    include_face: bool = False,
     head_scale: float = 1.0,
+    landmark_provider: Any = None,
 ) -> np.ndarray:
-    """Replace the target head with the source's, aligned on target landmarks.
+    """Transfer the source head shell (hair, ears, contour) onto the target.
 
-    Runs before the face swapper.  The complete source head (face included) is
-    pasted onto the target landmarks measured on the *original* frame, so the
-    target's old face never shows around the pasted head.  The swapper then
-    runs with those same target landmarks and repaints the face in place.
-    Returns the frame unchanged when the source has no 68-point map.
+    Runs before the face swapper.  Only the outer head shell is pasted, on the
+    target landmarks measured on the *original* frame; the target's inner face
+    is left in place so the swapper repaints it with the target's own
+    landmarks and mouth expression.  The source face gets the same 68-point
+    landmark provider as the target: mixing a provider (HRFFA) on the target
+    with the detector's native 68 points on the source shifted and rescaled the
+    pasted head.  Returns the frame unchanged when the source has no 68-point
+    map.
     """
     from scripts.flame_identity.head_swap import swap_head
+
+    if landmark_provider is not None:
+        source_bgr = _face_detection_array(_as_pil_image(source_image))
+        _attach_predicted_landmarks(source_face, landmark_provider, source_bgr)
 
     try:
         source_points = _face_points(source_face)
@@ -1052,7 +1061,7 @@ def _apply_head_swap(
                 points,
                 strength=float(strength),
                 include_neck=bool(include_neck),
-                include_face=True,
+                include_face=bool(include_face),
                 head_scale=float(head_scale),
             )
         except Exception as exc:  # pragma: no cover - guard for odd detections
@@ -1122,13 +1131,15 @@ def swap_face(
     ``nsfw_check`` is off by default.  Pass ``True`` to run the optional
     ``ifnude`` gate and skip the swap on confidently explicit images.
 
-    ``include_head`` (default off) adds the whole-head stage: the source's
-    head (outline, hair, ears, face) is pasted onto the target's own landmarks
-    before the face swap; the face swapper then repaints the face in place with
-    those same landmarks.  With ``include_head`` the target's mouth lock is
-    skipped, so the source lips come through with the rest of the pasted head.
+    ``include_head`` (default off) adds the head-shell stage: the source's
+    hair, ears and head contour are pasted onto the target's own landmarks
+    before the face swap, while the target's inner face (and its expression)
+    stays in place.  The face swapper then repaints that inner face with the
+    same target landmarks, and the target mouth lock keeps working as usual.
     ``head_strength`` scales that composite (0..1), ``head_scale``
     grows/shrinks the head mask around the source's natural head size.
+    ``head_include_neck`` (default off) keeps the neck and clothes out of the
+    transfer.
     """
     result_image = target_img
     try:
@@ -1141,12 +1152,11 @@ def swap_face(
             "NSFW filtri hədəf şəkli işarələdi; swap atlandı. "
             "Filtri söndürmək üçün UI-da «NSFW filtri» seçimini bağlayın."
         )
-    head_active = bool(include_head and head_strength > 0)
-    # A head swap replaces the whole head, lips included.  Locking the
-    # target's mouth on top of the pasted head left the target's lips sitting
-    # on the source face (they did not match it).
-    effective_preserve_mouth = bool(preserve_mouth and not head_active)
-    effective_include_lips = bool(include_lips or head_active)
+    # Head swap only transfers the outer head shell (hair, ears, contour); the
+    # target's inner face, expression and lips stay in place, so the mouth
+    # lock / lip selection keep their normal meaning with or without it.
+    effective_preserve_mouth = bool(preserve_mouth)
+    effective_include_lips = bool(include_lips)
     if (model is not None or swapper is not None) and not scale:
         # ``source_img`` may itself be a list; keep the old single-image API.
         if isinstance(source_img, (list, tuple)):
@@ -1234,6 +1244,7 @@ def swap_face(
                     strength=head_strength,
                     include_neck=head_include_neck,
                     head_scale=head_scale,
+                    landmark_provider=landmark_provider,
                 )
 
             result = target_bgr

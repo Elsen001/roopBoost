@@ -109,13 +109,19 @@ The same package now also contains the production-oriented pieces:
 - **SDXL-Turbo preset** — `SDXLTurboRefiner` wraps a 4-step, `strength=0.18`
   img2img pass for 512px face crops.
 - **Baş dəyişmə (head swap)** — `swap_head` / `swap_face(..., include_head=True)`
-  pastes the complete source head (hair, ears, temples, outline, face) onto the
-  target's own 68 landmarks before the face swap; the face swapper then repaints
-  the face in place with those same landmarks and the target's mouth expression
-  is locked from the original target frame. Model-free (numpy + OpenCV): a
-  similarity transform on the stable landmarks (eyes, nose bridge, jaw), a
-  feathered whole-head mask and LAB colour harmonisation. `head_strength`
-  scales the composite and `head_scale` grows/shrinks the head mask.
+  transfers the source's outer head shell (hair, ears, temples, head contour)
+  onto the target's own 68 landmarks before the face swap. The target's inner
+  face (68-point hull + forehead, and therefore its mimicry/expression) is kept
+  in place; the face swapper then repaints it with those same target landmarks
+  and the target's mouth lock stays active. The neck, collar and clothes are
+  excluded from both the source mask and the target cleanup. Model-free (numpy
+  + OpenCV): GrabCut silhouette seeded by a rounded head prior and checked
+  against the backdrop palette, a similarity transform on the stable landmarks
+  (eyes, nose bridge, jaw), background-only fill where the target's old head
+  shell was, a feathered mask and skin-only LAB colour harmonisation.
+  `head_strength` scales the composite, `head_scale` grows/shrinks the head
+  mask, `head_include_neck` (off by default) optionally includes the upper neck,
+  and `include_face=True` pastes the source face too (standalone use).
 - **High-angle 68-point landmarks** — `HRFFA68LandmarkProvider` runs
   PINTO0309's HRFFA whole-head aligner (yaw ±90°, pitch beyond ±85°, full 360°
   roll) and replaces the detector's frontal 68-point map when selected.
@@ -249,12 +255,12 @@ Two UI switches are opt-in and off by default:
 - **Ağız və dodaqları da swap et** — unchecked keeps the target's lips and
   inner mouth (`include_lips=False`, `preserve_mouth=True`); checked lets the
   source lips/mouth through (`include_lips=True`, `preserve_mouth=False`).
-- **Baş dəyişmə** — unchecked is the normal face-only swap. Checked pastes the
-  source's hair, ears, head outline and face onto the target's own landmarks
+- **Baş dəyişmə** — unchecked is the normal face-only swap. Checked transfers
+  the source's hair, ears and head contour onto the target's own landmarks
   (`include_head=True`, `head_strength` slider 0..1) and runs the face swapper
-  on top with the same target landmarks; the target's mouth expression is still
-  taken from the original target frame. It works in both the image and video
-  tabs.
+  on top with the same target landmarks; the target's inner face, mimicry and
+  mouth expression stay in place and the mouth lock keeps working. The target's
+  neck and clothes are not touched. It works in both the image and video tabs.
 
 ## Running on a GPU VM (GCP Compute Engine, etc.)
 

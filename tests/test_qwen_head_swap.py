@@ -4,6 +4,7 @@ No torch / diffusers / GPU is needed: the Qwen pipeline is replaced by a fake
 callable and the loader / LoRA conversion are exercised on plain dicts.
 """
 
+import io
 import os
 import tempfile
 from types import SimpleNamespace
@@ -17,10 +18,14 @@ import scripts.swapper as swapper
 from scripts.flame_identity import qwen_edit
 from scripts.flame_identity.landmarks import TEMPLATE_68
 from scripts.flame_identity.qwen_edit import (
+    HEAD_DEFAULT_CFG,
+    HEAD_DEFAULT_STEPS,
     HEAD_LORA_FILE,
     HEAD_LORA_REPO,
+    HEAD_LORA_SCALE,
     HEAD_SWAP_PROMPT,
     QwenHeadSwap,
+    _output_dimensions,
     comfy_lora_to_diffusers,
     head_crop_box,
 )
@@ -44,7 +49,7 @@ class _FakePipeline:
         w, h = target_pil.size
         if self.output_size is not None:
             w, h = self.output_size
-        # Deliberately a different size: Qwen returns ~1 MP, not the crop size.
+        # Deliberately a different size: Qwen returns the requested ~1 MP size.
         out = Image.new("RGB", (max(2, w // 2), max(2, h // 2)), self.color)
         return SimpleNamespace(images=[out])
 
@@ -55,14 +60,14 @@ def test_comfy_lora_converts_to_diffusers_keys_and_drops_bias_deltas():
         "diffusion_model.img_in.lora_up.weight": np.ones((4, 2), np.float32),
         "diffusion_model.img_in.alpha": np.array(4.0, np.float32),
         "diffusion_model.img_in.diff_b": np.zeros(4, np.float32),
-        "transformer_blocks.0.attn.to_q.lora_down.weight": np.ones(
+        "diffusion_model.transformer_blocks.0.attn.to_q.lora_down.weight": np.ones(
             (4, 8), np.float16
         ),
-        "transformer_blocks.0.attn.to_q.lora_up.weight": np.ones(
+        "diffusion_model.transformer_blocks.0.attn.to_q.lora_up.weight": np.ones(
             (8, 4), np.float16
         ),
-        "transformer_blocks.0.attn.to_q.alpha": np.array(8.0, np.float32),
-        "transformer_blocks.0.attn.to_q.diff": np.zeros(8, np.float16),
+        "diffusion_model.transformer_blocks.0.attn.to_q.alpha": np.array(8.0, np.float32),
+        "diffusion_model.transformer_blocks.0.attn.to_q.diff": np.zeros(8, np.float16),
     }
     converted = comfy_lora_to_diffusers(raw)
 
@@ -107,6 +112,10 @@ def test_bundled_lora_constants_point_to_the_v5_2511_files():
     assert "Picture 2" in HEAD_SWAP_PROMPT
     assert "eye" in HEAD_SWAP_PROMPT.lower()
     assert "expression" in HEAD_SWAP_PROMPT.lower()
+    # Official BFS V5 workflow baseline.
+    assert HEAD_DEFAULT_STEPS == 20
+    assert HEAD_DEFAULT_CFG == 2.5
+    assert HEAD_LORA_SCALE == 1.1
 
 
 def test_head_crop_box_is_square_inside_the_image_and_covers_the_head():
@@ -128,6 +137,15 @@ def test_head_crop_box_is_square_inside_the_image_and_covers_the_head():
     assert head_crop_box(np.zeros((0, 2)), image.shape) == (0, 0, 480, 420)
 
 
+def test_output_dimensions_keep_aspect_and_are_multiples_of_32():
+    assert _output_dimensions((0, 0, 300, 300)) == (1024, 1024)
+    width, height = _output_dimensions((10, 20, 310, 170))
+    assert width % 32 == 0 and height % 32 == 0
+    assert abs((width / height) - (300 / 150)) < 0.05
+    area = width * height
+    assert 0.8e6 < area < 1.3e6
+
+
 def test_qwen_head_swap_crops_both_heads_and_blends_only_the_crop_back():
     target = np.full((260, 260, 3), (200, 60, 60), dtype=np.uint8)  # reddish
     source = np.full((260, 260, 3), (60, 60, 200), dtype=np.uint8)  # bluish
@@ -136,7 +154,7 @@ def test_qwen_head_swap_crops_both_heads_and_blends_only_the_crop_back():
     before = target.copy()
 
     pipeline = _FakePipeline(output_size=(96, 96), color=(12, 190, 34))
-    refiner = QwenHeadSwap(pipeline=pipeline, steps=8, true_cfg_scale=1.0)
+    refiner = QwenHeadSwap(pipeline=pipeline)
 
     result = refiner.swap(
         source,
@@ -149,8 +167,7 @@ def test_qwen_head_swap_crops_both_heads_and_blends_only_the_crop_back():
     call = pipeline.calls[0]
     assert len(call["image"]) == 2
     target_pil, source_pil = call["image"]
-    # Both inputs are square head crops (the Qwen pipeline derives its output
-    # aspect from the image aspect ratio, so square/square -> 1:1 output).
+    # Both inputs are square head crops.
     assert target_pil.size[0] == target_pil.size[1]
     assert source_pil.size[0] == source_pil.size[1]
     # BFS V5 order: Picture 1 = target (reddish), Picture 2 = source (bluish).
@@ -163,10 +180,14 @@ def test_qwen_head_swap_crops_both_heads_and_blends_only_the_crop_back():
         [60, 60, 200],
     )
     assert call["prompt"] == HEAD_SWAP_PROMPT
-    assert call["num_inference_steps"] == 8
-    assert call["true_cfg_scale"] == 1.0
-    # CFG is off at 1.0, so no negative prompt is passed (avoids the warning).
-    assert "negative_prompt" not in call
+    # Official BFS V5 baseline settings.
+    assert call["num_inference_steps"] == HEAD_DEFAULT_STEPS
+    assert call["true_cfg_scale"] == HEAD_DEFAULT_CFG
+    assert call["guidance_scale"] == 1.0
+    assert call["negative_prompt"] == qwen_edit.HEAD_SWAP_NEGATIVE_PROMPT
+    assert call["num_images_per_prompt"] == 1
+    # Output size is requested explicitly from the target crop aspect (~1 MP).
+    assert call["width"] == call["height"] == 1024
 
     box = head_crop_box(target_points, target.shape)
     x0, y0, x1, y1 = box
@@ -185,12 +206,30 @@ def test_qwen_head_swap_crops_both_heads_and_blends_only_the_crop_back():
     np.testing.assert_array_equal(target, before)
 
 
-def test_qwen_head_swap_passes_negative_prompt_with_cfg_and_handles_strength():
+def test_qwen_head_swap_whole_frame_fallback_without_target_landmarks():
+    target = np.full((180, 320, 3), (200, 60, 60), dtype=np.uint8)
+    source = np.full((200, 200, 3), (60, 60, 200), dtype=np.uint8)
+    pipeline = _FakePipeline(color=(12, 190, 34))
+    refiner = QwenHeadSwap(pipeline=pipeline)
+
+    result = refiner.swap(source, target, target_points=None, source_points=None)
+    assert result.shape == target.shape
+    call = pipeline.calls[-1]
+    # Target aspect is preserved at ~1 MP instead of following the last image.
+    width, height = _output_dimensions((0, 0, 320, 180))
+    assert call["width"] == width and call["height"] == height
+    assert width > height
+    centre = result[target.shape[0] // 2, target.shape[1] // 2].astype(int)
+    assert np.abs(centre - np.array([12, 190, 34])).max() <= 3
+
+
+def test_qwen_head_swap_cfg_and_strength_handling():
     target = np.full((200, 200, 3), (180, 80, 80), dtype=np.uint8)
     source = np.full((200, 200, 3), (80, 80, 180), dtype=np.uint8)
     points = _landmarks(center=(100.0, 95.0), scale=26.0)
     pipeline = _FakePipeline(color=(10, 220, 30))
     refiner = QwenHeadSwap(pipeline=pipeline, steps=20, true_cfg_scale=2.5)
+    no_cfg = QwenHeadSwap(pipeline=pipeline, steps=8, true_cfg_scale=1.0)
 
     zero = refiner.swap(source, target, target_points=points, strength=0.0)
     np.testing.assert_array_equal(zero, target)
@@ -205,6 +244,12 @@ def test_qwen_head_swap_passes_negative_prompt_with_cfg_and_handles_strength():
     expected = 0.5 * np.array([10, 220, 30]) + 0.5 * np.array([180, 80, 80])
     np.testing.assert_allclose(centre, expected, atol=3.0)
 
+    # CFG off (scale 1.0): no negative prompt is passed with the Lightning
+    # schedule.
+    no_cfg.swap(source, target, target_points=points)
+    assert "negative_prompt" not in pipeline.calls[-1]
+    assert pipeline.calls[-1]["num_inference_steps"] == 8
+
 
 def test_qwen_head_swap_rejects_bad_configuration():
     with pytest.raises(TypeError):
@@ -213,6 +258,8 @@ def test_qwen_head_swap_rejects_bad_configuration():
         QwenHeadSwap(pipeline=_FakePipeline(), steps=0)
     with pytest.raises(ValueError):
         QwenHeadSwap(pipeline=_FakePipeline(), true_cfg_scale=0.5)
+    with pytest.raises(ValueError):
+        QwenHeadSwap(pipeline=_FakePipeline(), guidance_scale=-1.0)
 
 
 def test_apply_qwen_head_swap_returns_bgr_and_forwards_landmarks(monkeypatch):
@@ -398,8 +445,6 @@ def _swap_face_with_fake_backend(monkeypatch, *, qwen_succeeds=True, backend="au
             os.unlink(result.path)
         except OSError:
             pass
-    import io
-
     out_rgb = np.array(Image.open(io.BytesIO(payload)).convert("RGB"))
     return seen, edited_bgr, out_rgb
 
@@ -465,7 +510,17 @@ def test_default_model_prefers_nf4_only_with_bitsandbytes_on_cuda(monkeypatch):
     )
     assert qwen_edit._default_model_id("cuda") == qwen_edit.QWEN_EDIT_NF4_MODEL
     assert qwen_edit._default_model_id("cpu") == qwen_edit.QWEN_EDIT_BASE_MODEL
+    # A 40+ GB card uses the official bf16 weights, no quantization needed.
+    assert qwen_edit._default_model_id("cuda", 48.0) == qwen_edit.QWEN_EDIT_BASE_MODEL
+    assert qwen_edit._default_model_id("cuda", 24.0) == qwen_edit.QWEN_EDIT_NF4_MODEL
     monkeypatch.setattr(qwen_edit, "_has_module", lambda name: False)
-    assert qwen_edit._default_model_id("cuda") == qwen_edit.QWEN_EDIT_BASE_MODEL
+    assert qwen_edit._default_model_id("cuda", 24.0) == qwen_edit.QWEN_EDIT_BASE_MODEL
     monkeypatch.setenv("ROOP_QWEN_EDIT_MODEL", "custom/model")
     assert qwen_edit._default_model_id("cuda") == "custom/model"
+
+
+def test_lightning_lora_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("ROOP_QWEN_LIGHTNING", raising=False)
+    assert qwen_edit._env_flag("ROOP_QWEN_LIGHTNING", False) is False
+    monkeypatch.setenv("ROOP_QWEN_LIGHTNING", "1")
+    assert qwen_edit._env_flag("ROOP_QWEN_LIGHTNING", False) is True

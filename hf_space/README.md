@@ -7,39 +7,43 @@ sdk: gradio
 sdk_version: 6.33.0
 app_file: app.py
 python_version: "3.11"
-suggested_hardware: t4-small
+suggested_hardware: l4x1
 pinned: false
 license: agpl-3.0
-short_description: Face swap with HyperSwap, whole-head swap, BiSeNet masking and FLAME mesh
+short_description: Head swap with Qwen-Image-Edit-2511 and BFS Head Swap V5 LoRA
 ---
 
-# RoopBoost — Hugging Face Space
+# RoopBoost — Qwen-Image-Edit-2511 baş dəyişmə
 
-Üz dəyişdirmə (face swap) tətbiqi: HyperSwap-256, baş dəyişmə (head swap),
-FAN 68 landmark, BiSeNet oklüziya qoruması, AdaFace çoxmənbə yoxlaması, FLAME
-3D mesh həndəsəsi, SDXL-Turbo keyfiyyət refiner-i və IC-Light neyral
-işıqlandırması. Bu qovluq `modal_app.py`-nin Gradio SDK üçün portudur —
-**Dockerfile lazım deyil**.
+Bu Space **yalnız baş dəyişmə** (head swap) funksiyasını göstərir. Hədəf
+şəkildəki baş, rəsmi **Qwen-Image-Edit-2511** modeli və **BFS Head Swap V5**
+LoRA-sı ilə mənbə şəxsin başı ilə əvəz olunur. Başqa face-swap modeli, ağız
+kilidi və ya əlavə mərhələ işlədilmir.
+
+## Nə edir
+
+- Mənbədən: saç, göz rəngi, burun quruluşu və baş quruluşu.
+- Hədəfdən: işıq, fon, bədən, baxış istiqaməti, baş fırlanması və mimika.
+- Rəsmi BFS "Head Swap 2511 - V5 Simple Workflow" ayarları:
+  - Model: `Qwen/Qwen-Image-Edit-2511` (bf16, ≥ 40 GB VRAM) və ya
+    `seochan99/Qwen-Image-Edit-2511-bnb-nf4` (NF4, ~17 GB VRAM, 24 GB kart).
+  - LoRA: `Alissonerdx/BFS-Best-Face-Swap` →
+    `bfs_head_v5_2511_merged_version_rank_16_fp16.safetensors`, güc 1.1.
+  - 20 addım, CFG (`true_cfg_scale`) 2.5, `guidance_scale` 1.0, modelin öz
+    scheduler-i, Lightning LoRA söndürülüb.
+  - Picture 1 = hədəf şəkil, Picture 2 = mənbə baş/üz şəkli.
+  - Çıxış ~1 MP, sonra orijinal ölçüyə qaytarılıb kənarları yumşaq
+    qarışdırılır.
 
 ## Necə işə salınır
 
-1. huggingface.co → **New Space** → **Gradio** SDK seçin.
-2. Bu qovluqdakı 4 faylı Space repo-suna yükləyin:
+1. Bu qovluqdakı 4 faylı Space repo-suna yükləyin:
    `app.py`, `requirements.txt`, `packages.txt`, `README.md`.
-3. Space avtomatik `requirements.txt` və `packages.txt`-i quraşdırır, sonra
-   `python app.py` işlədir.
-
-Böyük əsas fayllar Space repo-suna yüklənmir — `app.py` onları işə salınanda
-GitHub repo-sundan çəkir:
-
-- `scripts/` qovluğu (bütün swap pipeline-ı) `Elsen001/roopBoost` repo-sunun
-  `test` budağından endirilir və `/data/roopboost-models/src` altında keşlənir
-  (daimi yaddaş yoxdursa `./models/src`).
-  Başqa budaq/mənbə üçün `ROOP_SOURCE_REF`, `ROOP_SOURCE_REPO` və ya
-  `ROOP_SCRIPTS_URL` mühit dəyişənlərini təyin edin.
-- LivePortrait mənbə kodu yalnız LivePortrait seçiləndə GitHub-dan endirilir.
-- Model çəkiləri (HyperSwap, AdaFace, BiSeNet, FLAME, SDXL-Turbo, IC-Light,
-  LivePortrait weights, HRFFA) ilk istifadədə Hugging Face Hub-dan endirilir.
+2. Space `requirements.txt` və `packages.txt`-i qurur, sonra `python app.py`
+   işlədir.
+3. `scripts/` qovluğu `Elsen001/roopBoost` repo-sunun `test` budağından
+   endirilib keşlənir (`ROOP_SOURCE_REF`, `ROOP_SOURCE_REPO`,
+   `ROOP_SCRIPTS_URL` ilə dəyişdirilə bilər).
 
 Lokal test:
 
@@ -48,56 +52,28 @@ pip install -r requirements.txt
 python app.py            # http://localhost:7860
 ```
 
-## Xüsusiyyətlər
-
-- **Baş dəyişmə (head swap):** Qwen-Image-Edit-2511 + BFS head-swap V5 LoRA
-  (Lightning sürət LoRA-sı ilə) hədəfin başını mənbənin başı ilə yenidən çəkir:
-  saç, göz rəngi və burun quruluşu mənbədən, işıq/fon/bədən, baxış istiqaməti,
-  baş fırlanması və mikromimika hədəfdən qalır; sonra üz dəyişdirmə və ağız
-  kilidi işləyir. Torch/diffusers/CUDA olmayanda və ya `head_backend="classic"`
-  ilə model-siz qabıq köçürməsinə düşür. Güc `0..1` slider ilə tənzimlənir.
-- **HyperSwap pixel boost:** 256 / 512 / 768 / 1024 phase-plane seçimləri.
-- **68 nöqtəli landmark:** Auto (InsightFace 1k3d68 / FaceFusion FAN) və HRFFA
-  variantları (kəskin bucaqlar üçün).
-- **Əlavə modellər:** AdaFace, BiSeNet oklüziya qoruması, FLAME həndəsəsi,
-  SDXL-Turbo (IP-Adapter-FaceID ilə), IC-Light, LivePortrait.
-- **Video:** kadrlar arası sabitlik və landmark hamarlanması.
-- **NSFW filtri:** istəyə bağlı (ifnude quraşdırılmayıbsa, yoxlama keçir).
-
-## Nəyi dəyişdirdik (orijinal repo ilə müqayisədə)
-
-- `app.py` — Modal asılılığı yoxdur, `/root/roopboost` kimi sabit yollar yoxdur.
-  Modellər `ROOP_MODEL_ROOT`-a yüklənir (`/data/roopboost-models` varsa orada,
-  əks halda `./models`).
-- ONNX provayderləri `scripts.flame_identity.onnx_providers` ilə seçilir: CUDA
-  varsa GPU, yoxsa CPU (səbəb loga yazılır).
-- `requirements.txt` — Python 3.11 üçün yeniləndi. `gradio==6.33.0` istifadə
-  olunur: köhnə 4.44.1 yeni `pydantic` ilə uyğun deyil və səhifə HTTP 500 verir.
-- `ifnude` artıq məcburi deyil: NSFW yoxlaması əlçatan deyilsə, swap davam edir.
-
 ## Donanım
 
-- `hyperSwap` ONNX modelləri CPU-da da işləyir, lakin yavaşdır. **t4-small**
-  (və ya daha güclü GPU) tövsiyə olunur.
-- SDXL-Turbo (IP-Adapter-FaceID ilə) və IC-Light `requirements.txt`-dəki
-  `torch`, `diffusers`, `transformers`, `accelerate` ilə işləyir.
-  - GPU-da `float16`, CPU-da `float32` avtomatik seçilir.
-  - CPU-da SD1.5 (IC-Light) 512 px crop üçün ~6 GB, SDXL-Turbo isə ~9 GB yaddaş
-    istəyir; t4-small (16 GB) rahat bəs edir.
-- Modellər ilk istifadədə endirilir (HyperSwap ~403 MB). Space-in yaddaşı
-  daimi deyilsə, hər yenidən başlamada yenidən endirilir.
+- CUDA GPU mütləqdir. **l4x1 (24 GB)** tövsiyə olunur: NF4 model (~17 GB)
+  rahat yerləşir.
+- 40 GB-dan çox VRAM olan kartda (A100 80 GB, H200) rəsmi bf16 model
+  avtomatik seçilir.
+- 16 GB kartda NF4 yüklənəndə model hissələri CPU-ya offload olunur (yavaş).
+- Model və LoRA ilk istifadədə Hugging Face Hub-dan endirilir
+  (`ROOP_MODEL_ROOT`, defolt `/data/roopboost-models` və ya `./models`).
 
-## Çətin bucaqlar və 3D mesh
+## Mühit dəyişənləri (istəyə bağlı)
 
-- Detektor profil/əyik üzlərdə sıfır nəticə verəndə `get_face_single` əvvəl
-  şəkli aynalayır, sonra ±25…±75° fırladıb yenidən axtarır və tapılan üzü
-  orijinal koordinatlara geri çevirir (`scripts/swapper.py`).
-- FLAME mesh-inin proyeksiyası Y oxu ilə düzgün uyğunlaşdırıldı (FLAME Y-up,
-  şəkillər Y-down).
-- «FLAME həndəsə» üçün fit faylı verilməlidir (`.npz` / `.json`).
+- `ROOP_QWEN_EDIT_MODEL` — başqa model repo-sunu göstərmək üçün.
+- `ROOP_QWEN_STEPS` (defolt 20), `ROOP_QWEN_CFG` (2.5),
+  `ROOP_QWEN_GUIDANCE` (1.0), `ROOP_QWEN_LORA_SCALE` (1.1),
+  `ROOP_QWEN_CROP` (3.0), `ROOP_QWEN_SEED` (42).
+- `ROOP_QWEN_LIGHTNING=1` — CustomLightning LoRA-sını aktivləşdirir (8 addım,
+  CFG 1.0); rəsmi V5 iş axınında söndürülüb, keyfiyyət üçün tövsiyə olunmur.
 
 ## İstifadə qaydaları
 
 Yalnız istifadəsinə icazəniz olan şəxslərin şəkillərindən istifadə edin.
-HyperSwap çəkiləri ResearchRAIL lisenziyası ilə yayımlanır — istifadə etməzdən
-əvvəl model şərtləri ilə tanış olun. Bu proqram AGPL-3.0 altındadır.
+Qwen-Image-Edit-2511 Apache-2.0, BFS LoRA-ları MIT lisenziyası ilə yayımlanır;
+istifadə etməzdən əvvəl model şərtləri ilə tanış olun. Bu proqram AGPL-3.0
+altındadır.

@@ -108,25 +108,22 @@ The same package now also contains the production-oriented pieces:
   micro-texture while keeping swapped colour and lighting.
 - **SDXL-Turbo preset** — `SDXLTurboRefiner` wraps a 4-step, `strength=0.18`
   img2img pass for 512px face crops.
-- **Baş dəyişmə (head swap)** — `swap_face(..., include_head=True)` runs a head
-  stage before the face swap. On a GPU runtime with the updated requirements it
-  uses **Qwen-Image-Edit-2511** (`QwenImageEditPlusPipeline`, NF4 base
-  `seochan99/Qwen-Image-Edit-2511-bnb-nf4` by default) with the **BFS head-swap
-  V5 LoRA** and the Lightning step-distillation LoRA
-  (`scripts/flame_identity/qwen_edit.py`): a square crop around the target head
-  is repainted as the source head (hair, eye colour, nose structure) while the
-  target photo's lighting, background, body, eye direction, head rotation and
-  micro-expressions are copied from Picture 1, then feather-blended back at
-  full resolution. The edited frame is the new target for face detection, so
-  the swapper repaints the inner face with the source identity and the target
-  landmarks and the target mouth lock stays active. When torch/diffusers/CUDA
-  (or the NF4 backend) is unavailable — or with `head_backend="classic"` —
-  the model-free `swap_head` shell transfer is used instead (numpy + OpenCV:
-  GrabCut silhouette above the chin, stable-landmark similarity, target
-  cleanup filled from the background only, feathered composite).
-  `head_strength` scales the head edit, `head_scale` / `head_include_neck`
-  tune the model-free mask, and `include_face=True` pastes the source face too
-  in standalone `swap_head` use.
+- **Baş dəyişmə (head swap)** — the app (`app.py`) exposes **only** the
+  Qwen-Image-Edit-2511 head swap. It uses the official
+  `Qwen/Qwen-Image-Edit-2511` model (bf16 on >= 40 GB VRAM, or the NF4 mirror
+  `seochan99/Qwen-Image-Edit-2511-bnb-nf4` on 24 GB cards) with the **BFS
+  head-swap V5 LoRA** (`bfs_head_v5_2511_merged_version_rank_16_fp16`,
+  strength 1.1) and the settings from the official BFS V5 workflow: 20 steps,
+  CFG (`true_cfg_scale`) 2.5, `guidance_scale` 1.0, the model's own scheduler,
+  no Lightning LoRA, Picture 1 = target / Picture 2 = source, ~1 MP output
+  resized and feather-blended back into the target. The target's lighting,
+  background, body, eye direction, head rotation and micro-expressions are
+  kept; the source hair, eye colour and nose structure are transferred. No
+  HyperSwap face swap, mouth lock or other stage runs on top of the Qwen
+  result. `scripts/flame_identity/qwen_edit.py` holds the backend
+  (`QwenHeadSwap`, `get_head_swap`, `head_crop_box`). The older model-free
+  `swap_head` shell and `swap_face(..., include_head=True, head_backend=...)`
+  remain in the library as a fallback, but the app does not use them.
 - **High-angle 68-point landmarks** — `HRFFA68LandmarkProvider` runs
   PINTO0309's HRFFA whole-head aligner (yaw ±90°, pitch beyond ±85°, full 360°
   roll) and replaces the detector's frontal 68-point map when selected.

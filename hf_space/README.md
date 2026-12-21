@@ -50,8 +50,12 @@ python app.py            # http://localhost:7860
 
 ## Xüsusiyyətlər
 
-- **Baş dəyişmə (head swap):** mənbədən saç, qulaq və baş konturu götürülür,
-  üz mimikası isə hədəfdə qalır. Güc `0..1` slider ilə tənzimlənir.
+- **Baş dəyişmə (head swap):** Qwen-Image-Edit-2511 + BFS head-swap V5 LoRA
+  (Lightning sürət LoRA-sı ilə) hədəfin başını mənbənin başı ilə yenidən çəkir:
+  saç, göz rəngi və burun quruluşu mənbədən, işıq/fon/bədən, baxış istiqaməti,
+  baş fırlanması və mikromimika hədəfdən qalır; sonra üz dəyişdirmə və ağız
+  kilidi işləyir. Torch/diffusers/CUDA olmayanda və ya `head_backend="classic"`
+  ilə model-siz qabıq köçürməsinə düşür. Güc `0..1` slider ilə tənzimlənir.
 - **HyperSwap pixel boost:** 256 / 512 / 768 / 1024 phase-plane seçimləri.
 - **68 nöqtəli landmark:** Auto (InsightFace 1k3d68 / FaceFusion FAN) və HRFFA
   variantları (kəskin bucaqlar üçün).

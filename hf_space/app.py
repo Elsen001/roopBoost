@@ -451,6 +451,45 @@ def _require_torch(stage):
         )
 
 
+def _prefetch_qwen_head_swap():
+    """Download Qwen-Image-Edit-2511 + BFS head LoRA before the first call."""
+    if os.environ.get("ROOP_QWEN_HEAD", "1").strip().lower() in (
+        "0",
+        "false",
+        "off",
+        "no",
+    ):
+        return
+    if os.environ.get("ROOP_QWEN_PREFETCH", "1").strip().lower() in (
+        "0",
+        "false",
+        "off",
+        "no",
+    ):
+        return
+    try:
+        from scripts.flame_identity.qwen_edit import prefetch_head_swap_models
+
+        paths = prefetch_head_swap_models()
+        print(
+            f"[qwen-head] prefetched {len(paths)} files for the "
+            "Qwen-Image-Edit-2511 head swap",
+            flush=True,
+        )
+    except Exception as exc:  # network / storage errors must not block startup
+        print(f"[qwen-head] prefetch skipped: {exc}", flush=True)
+
+
+if _spaces is not None or os.environ.get(
+    "ROOP_QWEN_PREFETCH", ""
+).strip().lower() in ("1", "true", "yes", "on"):
+    threading.Thread(
+        target=_prefetch_qwen_head_swap,
+        name="qwen-head-prefetch",
+        daemon=True,
+    ).start()
+
+
 def get_hyperswap(model_name, pixel_boost=256):
     if model_name not in HYPERSWAP_MODELS:
         raise ValueError(f"Unsupported HyperSwap model: {model_name}")

@@ -108,20 +108,25 @@ The same package now also contains the production-oriented pieces:
   micro-texture while keeping swapped colour and lighting.
 - **SDXL-Turbo preset** — `SDXLTurboRefiner` wraps a 4-step, `strength=0.18`
   img2img pass for 512px face crops.
-- **Baş dəyişmə (head swap)** — `swap_head` / `swap_face(..., include_head=True)`
-  transfers the source's outer head shell (hair, ears, temples, head contour)
-  onto the target's own 68 landmarks before the face swap. The target's inner
-  face (68-point hull + forehead, and therefore its mimicry/expression) is kept
-  in place; the face swapper then repaints it with those same target landmarks
-  and the target's mouth lock stays active. The neck, collar and clothes are
-  excluded from both the source mask and the target cleanup. Model-free (numpy
-  + OpenCV): GrabCut silhouette seeded by a rounded head prior and checked
-  against the backdrop palette, a similarity transform on the stable landmarks
-  (eyes, nose bridge, jaw), background-only fill where the target's old head
-  shell was, a feathered mask and skin-only LAB colour harmonisation.
-  `head_strength` scales the composite, `head_scale` grows/shrinks the head
-  mask, `head_include_neck` (off by default) optionally includes the upper neck,
-  and `include_face=True` pastes the source face too (standalone use).
+- **Baş dəyişmə (head swap)** — `swap_face(..., include_head=True)` runs a head
+  stage before the face swap. On a GPU runtime with the updated requirements it
+  uses **Qwen-Image-Edit-2511** (`QwenImageEditPlusPipeline`, NF4 base
+  `seochan99/Qwen-Image-Edit-2511-bnb-nf4` by default) with the **BFS head-swap
+  V5 LoRA** and the Lightning step-distillation LoRA
+  (`scripts/flame_identity/qwen_edit.py`): a square crop around the target head
+  is repainted as the source head (hair, eye colour, nose structure) while the
+  target photo's lighting, background, body, eye direction, head rotation and
+  micro-expressions are copied from Picture 1, then feather-blended back at
+  full resolution. The edited frame is the new target for face detection, so
+  the swapper repaints the inner face with the source identity and the target
+  landmarks and the target mouth lock stays active. When torch/diffusers/CUDA
+  (or the NF4 backend) is unavailable — or with `head_backend="classic"` —
+  the model-free `swap_head` shell transfer is used instead (numpy + OpenCV:
+  GrabCut silhouette above the chin, stable-landmark similarity, target
+  cleanup filled from the background only, feathered composite).
+  `head_strength` scales the head edit, `head_scale` / `head_include_neck`
+  tune the model-free mask, and `include_face=True` pastes the source face too
+  in standalone `swap_head` use.
 - **High-angle 68-point landmarks** — `HRFFA68LandmarkProvider` runs
   PINTO0309's HRFFA whole-head aligner (yaw ±90°, pitch beyond ±85°, full 360°
   roll) and replaces the detector's frontal 68-point map when selected.
@@ -255,12 +260,14 @@ Two UI switches are opt-in and off by default:
 - **Ağız və dodaqları da swap et** — unchecked keeps the target's lips and
   inner mouth (`include_lips=False`, `preserve_mouth=True`); checked lets the
   source lips/mouth through (`include_lips=True`, `preserve_mouth=False`).
-- **Baş dəyişmə** — unchecked is the normal face-only swap. Checked transfers
-  the source's hair, ears and head contour onto the target's own landmarks
-  (`include_head=True`, `head_strength` slider 0..1) and runs the face swapper
-  on top with the same target landmarks; the target's inner face, mimicry and
-  mouth expression stay in place and the mouth lock keeps working. The target's
-  neck and clothes are not touched. It works in both the image and video tabs.
+- **Baş dəyişmə** — unchecked is the normal face-only swap. Checked runs the
+  Qwen-Image-Edit-2511 + BFS head-swap LoRA head stage before the face swap
+  (`include_head=True`, `head_strength` slider 0..1): the source's hair, eyes
+  and head replace the target's head while the target's lighting, background,
+  body, gaze direction, head rotation and micro-expressions are kept, and the
+  face swapper + mouth lock then run on the edited target. On CPU-only
+  runtimes it falls back to the model-free shell transfer. It works in both the
+  image and video tabs.
 
 ## Running on a GPU VM (GCP Compute Engine, etc.)
 

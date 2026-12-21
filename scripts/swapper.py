@@ -1071,6 +1071,70 @@ def _apply_head_swap(
     return result
 
 
+def _apply_qwen_head_swap(
+    source_image: Any,
+    target_bgr: np.ndarray,
+    source_face: Any,
+    target_face: Any,
+    *,
+    strength: float = 1.0,
+    landmark_provider: Any = None,
+) -> Optional[np.ndarray]:
+    """Paint the source head onto the target with Qwen-Image-Edit-2511.
+
+    The Qwen-Image-Edit-2511 + BFS head-swap LoRA stage (see
+    :mod:`scripts.flame_identity.qwen_edit`) repaints the target's head as the
+    source's head while keeping the target photo's lighting, background and
+    body, and copies the target's eye direction, head rotation and
+    micro-expressions.  Returns the edited frame in BGR, or ``None`` when the
+    Qwen backend is unavailable or fails: the caller then falls back to the
+    model-free shell transfer in :func:`_apply_head_swap`.
+    """
+    from scripts.flame_identity import qwen_edit
+
+    if not qwen_edit.is_available():
+        return None
+    try:
+        source_rgb = np.asarray(_as_pil_image(source_image).convert("RGB"))
+        if landmark_provider is not None:
+            _attach_predicted_landmarks(
+                source_face,
+                landmark_provider,
+                cv2.cvtColor(source_rgb, cv2.COLOR_RGB2BGR),
+            )
+        try:
+            source_points = _face_points(source_face)
+        except Exception:
+            source_points = None
+        if source_points is not None and source_points.shape[0] < 5:
+            source_points = None
+        try:
+            target_points = (
+                _face_points(target_face) if target_face is not None else None
+            )
+        except Exception:
+            target_points = None
+        if target_points is not None and target_points.shape[0] < 5:
+            target_points = None
+        head_swap = qwen_edit.get_head_swap()
+        target_rgb = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2RGB)
+        edited_rgb = head_swap.swap(
+            source_rgb,
+            target_rgb,
+            source_points=source_points,
+            target_points=target_points,
+            strength=float(strength),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Qwen head swap unavailable (%s); falling back to the model-free "
+            "head shell",
+            exc,
+        )
+        return None
+    return cv2.cvtColor(np.asarray(edited_rgb), cv2.COLOR_RGB2BGR)
+
+
 def swap_face(
     source_img: Image.Image,
     target_img: Image.Image,
@@ -1096,6 +1160,7 @@ def swap_face(
     head_strength: float = 1.0,
     head_include_neck: bool = False,
     head_scale: float = 1.0,
+    head_backend: str = "auto",
 ) -> ImageResult:
     """Swap faces, optionally fusing several source views and protecting occluders.
 
@@ -1131,15 +1196,20 @@ def swap_face(
     ``nsfw_check`` is off by default.  Pass ``True`` to run the optional
     ``ifnude`` gate and skip the swap on confidently explicit images.
 
-    ``include_head`` (default off) adds the head-shell stage: the source's
-    hair, ears and head contour are pasted onto the target's own landmarks
-    before the face swap, while the target's inner face (and its expression)
-    stays in place.  The face swapper then repaints that inner face with the
-    same target landmarks, and the target mouth lock keeps working as usual.
-    ``head_strength`` scales that composite (0..1), ``head_scale``
-    grows/shrinks the head mask around the source's natural head size.
-    ``head_include_neck`` (default off) keeps the neck and clothes out of the
-    transfer.
+    ``include_head`` (default off) adds the head-swap stage before the face
+    swap.  With the Qwen-Image-Edit-2511 + BFS head-swap LoRA backend
+    (``head_backend="auto"``, used when torch/diffusers/CUDA are available) the
+    target's head is repainted as the source's head (hair, eye colour, nose
+    structure) while the target photo's lighting, background, body, eye
+    direction, head rotation and micro-expressions are kept; the face swapper
+    then swaps the inner face identity with the target landmarks and the mouth
+    lock stays active.  ``head_backend="classic"`` forces the model-free shell
+    transfer (source hair/ears/contour pasted around the untouched target
+    inner face), which is also the automatic fallback when the Qwen backend is
+    unavailable.  ``head_strength`` scales the head edit (0..1) and blends the
+    Qwen result back over the target; ``head_scale`` grows/shrinks the
+    model-free mask; ``head_include_neck`` (default off) is only used by the
+    model-free shell.
     """
     result_image = target_img
     try:
@@ -1208,34 +1278,87 @@ def swap_face(
                 except Exception:
                     pass
 
-            # Detect the target faces once on the *original* frame.  The face
-            # swapper must align with the target's own landmarks, not with
-            # landmarks re-measured on the pasted head (that made the swapped
-            # face slide against the head).
-            target_faces = []
             target_face_indices = list(faces_index)
-            detected_face_indices = []
-            for face_num in target_face_indices:
-                target_face = get_face_single(
-                    original_target_bgr, face_index=face_num
-                )
-                if target_face is not None:
+            head_active = bool(include_head and head_strength > 0)
+            backend = str(head_backend or "auto").strip().lower()
+            base_target_bgr = original_target_bgr
+            qwen_head_applied = False
+            if head_active and backend != "classic":
+                # Qwen-Image-Edit-2511 head stage: repaint the head on the
+                # target *before* the target faces are measured, so every later
+                # stage (swapper, refiners, mouth lock) works in the edited
+                # geometry.
+                probe_face = None
+                for face_num in target_face_indices:
+                    probe_face = get_face_single(
+                        base_target_bgr, face_index=face_num
+                    )
+                    if probe_face is not None:
+                        break
+                if probe_face is not None:
                     _attach_predicted_landmarks(
-                        target_face, landmark_provider, original_target_bgr
+                        probe_face, landmark_provider, base_target_bgr
+                    )
+                    edited_bgr = _apply_qwen_head_swap(
+                        source_views[0],
+                        base_target_bgr,
+                        source_face,
+                        probe_face,
+                        strength=float(head_strength),
+                        landmark_provider=landmark_provider,
+                    )
+                    if edited_bgr is not None:
+                        original_target_bgr = edited_bgr
+                        target_bgr = edited_bgr
+                        qwen_head_applied = True
+
+            def _detect_target_faces(image_bgr: np.ndarray):
+                faces = []
+                indices = []
+                for face_num in target_face_indices:
+                    target_face = get_face_single(
+                        image_bgr, face_index=face_num
+                    )
+                    if target_face is None:
+                        logger.info(f"No target face found for {face_num}")
+                        continue
+                    _attach_predicted_landmarks(
+                        target_face, landmark_provider, image_bgr
                     )
                     _stabilize_face_landmarks(
                         target_face, landmark_smoother, key=int(face_num)
                     )
-                    target_faces.append(target_face)
-                    detected_face_indices.append(int(face_num))
-                else:
-                    logger.info(f"No target face found for {face_num}")
+                    faces.append(target_face)
+                    indices.append(int(face_num))
+                return faces, indices
+
+            # Detect the target faces once on the *original* frame (or on the
+            # Qwen head-swap frame when that stage ran).  The face swapper must
+            # align with the target's own landmarks, not with landmarks
+            # re-measured on a pasted head (that made the swapped face slide
+            # against the head).
+            target_faces, detected_face_indices = _detect_target_faces(
+                original_target_bgr
+            )
+            if not target_faces and qwen_head_applied:
+                logger.warning(
+                    "No face detected on the Qwen head-swap result; reverting "
+                    "to the original target for the face swap"
+                )
+                original_target_bgr = base_target_bgr
+                target_bgr = base_target_bgr
+                qwen_head_applied = False
+                target_faces, detected_face_indices = _detect_target_faces(
+                    original_target_bgr
+                )
             # Remember where the face was *before* the generative stages.  The
             # target mouth must later be warped from this geometry to wherever
             # the refiner put the face.
             initial_target_points = [_face_points(face) for face in target_faces]
 
-            if include_head and head_strength > 0 and target_faces:
+            if head_active and target_faces and not qwen_head_applied:
+                # Model-free shell transfer (force with head_backend="classic"
+                # or automatic fallback when Qwen is unavailable / failed).
                 target_bgr = _apply_head_swap(
                     source_views[0],
                     original_target_bgr,

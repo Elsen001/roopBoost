@@ -374,6 +374,7 @@ def _run_swap_face_head(monkeypatch, *, include_head=True, **mouth_kwargs):
         include_head=include_head,
         head_strength=1.0,
         landmark_provider=object(),
+        head_backend="classic",
         **mouth_kwargs,
     )
     try:

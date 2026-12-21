@@ -133,6 +133,14 @@ from .harmonize import (
     mask_from_points,
 )
 from .head_swap import head_polygon, head_similarity, swap_head
+from .qwen_edit import (
+    QwenHeadSwap,
+    build_qwen_head_swap,
+    comfy_lora_to_diffusers,
+    get_head_swap,
+    head_crop_box,
+    prefetch_head_swap_models,
+)
 from .hyperswap import (
     HyperSwap256,
     find_hyperswap_model,
@@ -403,6 +411,12 @@ __all__ = [
     "get_embedding_provider",
     "head_polygon",
     "head_similarity",
+    "head_crop_box",
+    "QwenHeadSwap",
+    "build_qwen_head_swap",
+    "comfy_lora_to_diffusers",
+    "get_head_swap",
+    "prefetch_head_swap_models",
     "get_provider",
     "harmonize_colors",
     "identity_distance",

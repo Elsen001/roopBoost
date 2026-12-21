@@ -1,0 +1,43 @@
+# Hugging Face Space (Gradio SDK) dependencies.
+# Versiyalar çevik saxlanılıb ki, HF Gradio SDK-nın işlətdiyi Python
+# versiyası ilə uyğunlaşsın.
+
+gradio==6.33.0
+numpy==1.26.4
+pillow>=10.2.0
+scipy==1.13.1
+opencv-python==4.10.0.84
+onnx==1.16.1
+onnxruntime==1.19.2
+insightface==0.7.3
+cython
+
+# Diffusion stages (SDXL-Turbo, IC-Light, Qwen-Image-Edit-2511 head swap).
+# CPU-da fp32, GPU-da fp16/bf16 avtomatik seçilir (ROOP_TORCH_DTYPE ilə əl ilə).
+# GPU (t4-small / ZeroGPU) tövsiyə olunur. torch üst sərhədi qoyulmayıb ki,
+# HF-in öz torch məhdudiyyəti ilə toqquşmasın.
+torch>=2.0
+torchvision
+diffusers>=0.37
+transformers>=4.49
+accelerate
+safetensors
+sentencepiece
+# Qwen-Image-Edit-2511 "Baş dəyişmə" backend-i: NF4 4-bit baza + PEFT LoRA
+# (BFS head swap V5 2511 + Lightning distillation).
+peft>=0.15
+bitsandbytes>=0.46
+
+# LivePortrait (optional stage) runtime dependencies.
+pyyaml==6.0.1
+imageio==2.34.2
+lmdb==1.4.1
+tqdm==4.66.4
+rich==13.7.1
+ffmpeg-python==0.2.0
+scikit-image==0.24.0
+albumentations==1.4.10
+albucore==0.0.16
+matplotlib==3.9.0
+tyro==0.8.5
+pykalman==0.9.7
